@@ -137,6 +137,45 @@ def apply_subspecies(meta: pd.DataFrame, rules_path: pathlib.Path | None) -> pd.
     return meta
 
 
+# NCBI strain fields often hold a placeholder instead of being empty.
+NAME_PLACEHOLDERS = {"", "na", "n/a", "nan", "missing", "not applicable",
+                     "not provided", "unknown", "none"}
+NAME_SOURCES = ["user_strain_name", "strain"]
+
+
+def add_strain_name(meta: pd.DataFrame, key: str) -> pd.DataFrame:
+    """strain_name = user_strain_name, else strain, else the accession.
+
+    The accession stays the identifier; strain_name is for display, and
+    strain_name_source says which column it came from so a report can say
+    "strain unnamed" instead of presenting an accession as a strain name.
+    """
+    name = pd.Series(pd.NA, index=meta.index, dtype="object")
+    source = pd.Series(pd.NA, index=meta.index, dtype="object")
+    placeholders = 0
+    for col in NAME_SOURCES:
+        if col not in meta.columns:
+            continue
+        raw = meta[col].astype("string").str.strip()
+        usable = raw.notna() & ~raw.str.lower().isin(NAME_PLACEHOLDERS)
+        placeholders += int((raw.notna() & (raw != "") & ~usable).sum())
+        take = name.isna() & usable
+        name[take] = raw[take]
+        source[take] = col
+    fallback = name.isna()
+    name[fallback] = meta.loc[fallback, key].astype(str)
+    source[fallback] = "accession"
+    meta["strain_name"] = name
+    meta["strain_name_source"] = source
+    counts = meta["strain_name_source"].value_counts()
+    print("  strain_name_source: " + ", ".join(
+        f"{s} {int(counts.get(s, 0))}" for s in NAME_SOURCES + ["accession"]))
+    if placeholders:
+        print(f"  NOTE  {placeholders} placeholder value(s) such as 'missing' were "
+              f"treated as no name")
+    return meta
+
+
 def assign_tier(meta: pd.DataFrame, args: argparse.Namespace) -> pd.Series:
     level = meta["assembly_level"].astype("string")
     contigs = num(meta, "n_contigs")
@@ -178,10 +217,11 @@ def main() -> None:
                         "species_subsp equal to species.")
     p.add_argument("--accession-key", default="assembly_accession")
 
-    p.add_argument("--min-length", type=int, default=1_700_000)
-    p.add_argument("--max-length", type=int, default=3_300_000)
+    # Genome-size dependent, so no default: a new taxon must not inherit these.
+    p.add_argument("--min-length", type=int, required=True)
+    p.add_argument("--max-length", type=int, required=True)
+    p.add_argument("--tier1-min-n50", type=int, required=True)
     p.add_argument("--tier1-max-contigs", type=int, default=3)
-    p.add_argument("--tier1-min-n50", type=int, default=1_700_000)
     p.add_argument("--tier2-max-contigs", type=int, default=250)
     p.add_argument("--tier2-min-n50", type=int, default=20_000)
     p.add_argument("--min-completeness", type=float, default=95.0)
@@ -208,11 +248,11 @@ def main() -> None:
         sys.exit(f"ERROR: {args.candidates} is missing {missing}, which tiering "
                  f"needs.\n       columns: {', '.join(meta.columns)}")
 
-    before = len(meta)
-    meta = meta.drop_duplicates(subset=[key])
-    if len(meta) != before:
-        print(f"  WARN  dropped {before - len(meta)} duplicate {key} row(s)",
-              file=sys.stderr)
+    # Which of two rows for one accession is right cannot be decided here.
+    dupes = sorted(meta.loc[meta[key].duplicated(keep=False), key].astype(str).unique())
+    if dupes:
+        sys.exit(f"ERROR: {len(dupes)} {key} value(s) appear more than once in "
+                 f"{args.candidates.name}: {', '.join(dupes[:10])}")
     print(f"candidates: {len(meta)} genomes from {args.candidates.name}")
 
     # ----------------------------------------------------------- CheckM2
@@ -238,7 +278,8 @@ def main() -> None:
     # already-annotated table.
     meta = meta.drop(columns=[c for c in ("checkm2_completeness",
                                           "checkm2_contamination",
-                                          "tier_checkm2", "species_subsp")
+                                          "tier_checkm2", "species_subsp",
+                                          "strain_name", "strain_name_source")
                               if c in meta.columns])
     meta = meta.merge(qc, on=key, how="left")
 
@@ -262,6 +303,7 @@ def main() -> None:
 
     # ------------------------------------------------------- annotate + tier
     meta = apply_subspecies(meta, args.subspecies_rules)
+    meta = add_strain_name(meta, key)
     meta["tier_checkm2"] = assign_tier(meta, args)
 
     counts = meta["tier_checkm2"].value_counts()

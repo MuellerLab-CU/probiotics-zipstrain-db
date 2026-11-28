@@ -47,6 +47,7 @@
 import csv
 import hashlib
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -149,10 +150,21 @@ CANDIDATES   = Path(config["candidate_metadata"]) if config.get("candidate_metad
 CHECKM2_EXT  = config.get("checkm2_extension", ".fna")
 CHECKM2_FORCE = bool(config.get("checkm2_force", True))
 SUBSP_RULES  = config.get("subspecies_rules")
-QC_MIN_LENGTH       = int(config.get("qc_min_length", 1_700_000))
-QC_MAX_LENGTH       = int(config.get("qc_max_length", 3_300_000))
-QC_MIN_COMPLETENESS = float(config.get("qc_min_completeness", 95.0))
+# Genome-size dependent, so required: a new taxon must not inherit these.
+_missing_qc = [k for k in ("qc_min_length", "qc_max_length", "qc_tier1_min_n50")
+               if k not in config]
+if _missing_qc:
+    raise WorkflowError(f"config is missing {', '.join(_missing_qc)}; these depend on "
+                        f"the taxon's genome size and have no default.")
+QC_MIN_LENGTH        = int(config["qc_min_length"])
+QC_MAX_LENGTH        = int(config["qc_max_length"])
+QC_TIER1_MIN_N50     = int(config["qc_tier1_min_n50"])
+QC_MIN_COMPLETENESS  = float(config.get("qc_min_completeness", 95.0))
 QC_MAX_CONTAMINATION = float(config.get("qc_max_contamination", 5.0))
+QC_TIER1_MAX_CONTIGS = int(config.get("qc_tier1_max_contigs", 3))
+QC_TIER2_MAX_CONTIGS = int(config.get("qc_tier2_max_contigs", 250))
+QC_TIER2_MIN_N50     = int(config.get("qc_tier2_min_n50", 20_000))
+QC_COMPLETE_LEVELS   = list(config.get("qc_complete_levels", ["Complete Genome", "Chromosome"]))
 
 if RUN_QC:
     if CANDIDATES is None:
@@ -521,7 +533,7 @@ wildcard_constraints:
 #   database           copies several GB of profiles
 # Running any of those on a login node is antisocial at best and OOM-killed by
 # the node's cgroup at worst. They are ordinary Slurm jobs with real memory.
-localrules: all, merge_reads, samples_table, profile_db, manifest, \
+localrules: all, check_inputs, merge_reads, samples_table, profile_db, manifest, \
             qc_preprocess, presence_exclusions, species_groups
 
 
@@ -535,6 +547,33 @@ include: "rules/refdata.smk"
 
 
 # ============================================================ 1. quality QC ==
+
+rule check_inputs:
+    """Fail in seconds, before CheckM2's 12 h, if the genome folder and the
+    metadata table do not match exactly. See scripts/check_inputs.py."""
+    input:
+        candidates = CANDIDATES if CANDIDATES else [],
+        genomes    = GENOME_DIR,
+    output:
+        report = QC / "input_check.tsv",
+    params:
+        ext     = CHECKM2_EXT,
+        subsp   = "--needs-organism-name" if SUBSP_RULES else "",
+        scripts = SCRIPTS,
+    log:
+        str(LOGS / "check_inputs.log"),
+    conda:
+        ENV_ZIPSTRAIN
+    shell:
+        r"""
+        mkdir -p $(dirname {log}) $(dirname {output.report})
+        python3 -I {params.scripts}/check_inputs.py \
+            --candidates {input.candidates} \
+            --genome-dir {input.genomes} \
+            --ext {params.ext} {params.subsp} \
+            --out {output.report} > {log} 2>&1 || {{ cat {log} >&2; exit 1; }}
+        """
+
 
 rule checkm2:
     """Score every candidate genome. One job over the whole directory.
@@ -552,6 +591,7 @@ rule checkm2:
     input:
         genomes  = GENOME_DIR,
         database = CHECKM2_DB if CHECKM2_DB else [],
+        inputs_ok = QC / "input_check.tsv",
     output:
         report = CHECKM2_REPORT,
     params:
@@ -666,7 +706,12 @@ checkpoint qc_preprocess:
         rulesarg = (f"--subspecies-rules {SUBSP_RULES}" if SUBSP_RULES else ""),
         bounds   = (f"--min-length {QC_MIN_LENGTH} --max-length {QC_MAX_LENGTH} "
                     f"--min-completeness {QC_MIN_COMPLETENESS} "
-                    f"--max-contamination {QC_MAX_CONTAMINATION}"),
+                    f"--max-contamination {QC_MAX_CONTAMINATION} "
+                    f"--tier1-max-contigs {QC_TIER1_MAX_CONTIGS} "
+                    f"--tier1-min-n50 {QC_TIER1_MIN_N50} "
+                    f"--tier2-max-contigs {QC_TIER2_MAX_CONTIGS} "
+                    f"--tier2-min-n50 {QC_TIER2_MIN_N50} "
+                    "--complete-levels " + " ".join(shlex.quote(l) for l in QC_COMPLETE_LEVELS)),
     benchmark:
         str(BENCH / "qc_preprocess.tsv"),
     log:

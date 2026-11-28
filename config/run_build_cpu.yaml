@@ -69,10 +69,21 @@ checkm2_force: true             # it refuses to reuse an output directory
 # Subspecies labelling is data, not code, so the workflow stays taxon-agnostic.
 subspecies_rules: "config/subspecies_rules_bifidobacterium.tsv"
 
+# Tiering. Tier1: assembly level in qc_complete_levels, <= qc_tier1_max_contigs,
+# N50 >= qc_tier1_min_n50, length in bounds. Tier2: <= qc_tier2_max_contigs,
+# N50 >= qc_tier2_min_n50, length in bounds, completeness/contamination within
+# limits. Anything else is Rejected with a reason.
+# Taxon genome size -- required, no default:
 qc_min_length: 1700000
 qc_max_length: 3300000
+qc_tier1_min_n50: 1700000
+# Generic:
 qc_min_completeness: 95.0
 qc_max_contamination: 5.0
+qc_tier1_max_contigs: 3
+qc_tier2_max_contigs: 250
+qc_tier2_min_n50: 20000
+qc_complete_levels: ["Complete Genome", "Chromosome"]
 
 # ---- stage 2: reads -> profiles -----------------------------------------
 # GTDB IS LEFT UNTOUCHED, as before: no probiotic maps to B. animalis_B or the
