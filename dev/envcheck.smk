@@ -3,7 +3,7 @@
 #
 #   mkdir -p logs
 #   sbatch --chdir="$PWD" slurms/run_snakemake.sbatch \
-#          --snakefile workflow/envcheck.smk \
+#          --snakefile dev/envcheck.smk \
 #          --configfile config/run_build_cpu.local.yaml --name envcheck -- --sdm conda
 #   cat envcheck/*.txt
 #
@@ -35,7 +35,7 @@ echo "python      $(command -v python || echo none)"
 
 rule env_zipstrain:
     output: f"{OUT}/zipstrain.txt"
-    conda: "envs/zipstrain.yaml"
+    conda: "../workflow/envs/zipstrain.yaml"
     resources: mem_mb=4000, runtime=15
     shell:
         "{{ " + HEADER + r"""
@@ -53,7 +53,7 @@ print('duckdb', duckdb.__version__, '| pandas', pandas.__version__, \
 
 rule env_simulate:
     output: f"{OUT}/simulate.txt"
-    conda: "envs/simulate.yaml"
+    conda: "../workflow/envs/simulate.yaml"
     resources: mem_mb=2000, runtime=15
     shell:
         "{{ " + HEADER + r"""
@@ -68,7 +68,7 @@ rule env_simulate:
 
 rule env_refdata:
     output: f"{OUT}/refdata.txt"
-    conda: "envs/refdata.yaml"
+    conda: "../workflow/envs/refdata.yaml"
     resources: mem_mb=2000, runtime=15
     shell:
         "{{ " + HEADER + r"""
@@ -82,7 +82,7 @@ rule env_refdata:
 
 rule env_checkm2:
     output: f"{OUT}/checkm2.txt"
-    conda: "envs/checkm2.yaml"
+    conda: "../workflow/envs/checkm2.yaml"
     resources: mem_mb=4000, runtime=15
     shell:
         "{{ " + HEADER + r"""

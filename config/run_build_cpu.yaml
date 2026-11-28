@@ -1,10 +1,11 @@
 # BUILD mode, CPU-only, NO DEREPLICATION.
 #
-#   snakemake --profile workflow/slurm -s workflow/Snakefile \
-#             --configfile config/run_build_cpu.yaml
+# Template: copy to run_build_cpu.local.yaml (gitignored), fill in CHANGE_ME, then
+#   sbatch --chdir="$PWD" slurms/run_snakemake.sbatch \
+#          --configfile config/run_build_cpu.local.yaml
 #
-# Output goes to panel_db/<panel_name>/, a durable artifact that query runs
-# read. The old panel is untouched -- this writes beside it under a new name.
+# Output goes to <panel_db_dir>/<panel_name>/. Use a new panel_name for every
+# build: an existing directory's outputs count as up to date and are not rebuilt.
 #
 # WHAT CHANGED FROM run_build_gpu.yaml
 #
@@ -28,10 +29,7 @@
 #    ~327k pairs over the whole collection, so the build should come out
 #    FASTER overall.
 #
-# 2. CPU only. The GPU was there for the all-vs-all. The per-group stores are
-#    small enough for the numpy backend on a CPU node.
-#
-# 3. ship_profiles decides what lands in the database's profiles/ directory.
+# 2. ship_profiles decides what lands in the database's profiles/ directory.
 
 mode: build
 panel_name: "full_bifido_gtdb_r232_nodedup"      # -> panel_db/<panel_name>/

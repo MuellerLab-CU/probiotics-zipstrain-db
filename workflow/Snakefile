@@ -39,10 +39,10 @@
 # shows the DAG only as far as the first checkpoint, then re-expands. That is
 # correct, not a truncated DAG.
 #
-#   snakemake --profile workflow/slurm -s workflow/Snakefile \
-#             --configfile config/run_build.yaml
+#   sbatch --chdir="$PWD" slurms/run_snakemake.sbatch \
+#          --configfile config/run_build_cpu.local.yaml
 #
-#   snakemake -s workflow/Snakefile --configfile config/run_build.yaml -n
+#   snakemake -s workflow/Snakefile --configfile config/run_build_cpu.local.yaml -n
 
 import csv
 import hashlib
@@ -50,11 +50,10 @@ import sys
 from pathlib import Path
 
 
-# Every rule's prelude uses `set -o pipefail` and several use brace groups and
-# arrays, none of which POSIX sh guarantees. Snakemake picks bash by default on
-# most systems, but it falls back to `sh` where bash is not the login shell --
-# and the symptom is not a syntax error, it is a bowtie2 failure masked by a
-# successful samtools sort, i.e. a rule that "succeeds" with a truncated BAM.
+# bash, explicitly: under bash Snakemake prefixes every shell rule with
+# `set -euo pipefail;`, and the rules use brace groups and arrays. Under sh none
+# of that holds, and a failing bowtie2 piped into a succeeding samtools sort
+# "succeeds" with a truncated BAM.
 shell.executable("/bin/bash")
 
 
@@ -862,12 +861,10 @@ rule bowtie2_map:
     shell:
         r"""
         mkdir -p $(dirname {log}) $(dirname {output.bam})
-        # pipefail matters: without it a bowtie2 failure is masked by a
-        # successful samtools sort and the rule "succeeds" with a truncated
-        # BAM. activate() sets it; this comment is here so it stays set.
-        # Brace the whole pipeline so samtools' stderr lands in the log too.
-        # Redirecting only bowtie2 (2> {log}) sent view/sort/index errors to
-        # the Slurm job file instead, splitting one failure across two places.
+        # pipefail (Snakemake's bash prefix) is what stops a bowtie2 failure
+        # being masked by a successful samtools sort.
+        # Braced so every tool's stderr lands in {log}, not split into the
+        # Slurm job file.
         {{
           bowtie2 -x {params.prefix} \
               -1 {input.r1} -2 {input.r2} \
@@ -1054,11 +1051,9 @@ rule profile_db:
     benchmark:
         str(BENCH / "profile_db.tsv"),
     shell:
-        # set -euo pipefail, NOT inherited: this rule has no activate() (it
-        # needs no conda env) and Snakemake does not set it by default. Without
-        # it a `find` that matches nothing still writes a header-only CSV and
-        # the rule SUCCEEDS -- compare then runs on an empty database and fails
-        # somewhere much less obvious.
+        # A `find` that matches nothing still writes a header-only CSV, so the
+        # count check below is what fails the rule; without it every later
+        # rule runs on an empty profile set.
         r"""
         set -euo pipefail
         {{
@@ -1546,8 +1541,7 @@ rule database:
         """
 
 
-# =========================================================== test mode only ==
-# needs no conda activation.
+# ========================================================= resource report ==
 
 def _resource_report(outcome: str) -> None:
     """Summarise per-rule resource use. Never raises -- a reporting problem

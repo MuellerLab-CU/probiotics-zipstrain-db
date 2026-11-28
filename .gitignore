@@ -8,6 +8,8 @@ CLAUDE.md
 # local-only until the pipeline is final; rewritten as the published README
 docs/
 
+dev/
+
 # reference data cache and build outputs
 results/
 .snakemake/

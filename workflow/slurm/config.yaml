@@ -1,11 +1,5 @@
-# Snakemake Slurm profile for CURC Alpine -- CPU ONLY.
-#   snakemake --profile workflow/slurm -s workflow/Snakefile --configfile config/run_build_cpu.yaml
-#
-# Needs the executor plugin:  pip install snakemake-executor-plugin-slurm
-#
-# NO GPU ENTRIES. The rule that needed an accelerator was the global all-vs-all
-# (~327k pairs), and that rule no longer exists. What remains is per-group and
-# scoped, and runs on CPU with the numpy backend.
+# Snakemake Slurm profile for CURC Alpine, CPU only. Used by
+# slurms/run_snakemake.sbatch; the executor plugin comes from snakemake.yaml.
 #
 # The mapping-stage numbers are MEASURED on one genome x 3 seeds x 9 depths
 # (27 samples) against the 151-genome / 325 MB Bifidobacterium reference:
