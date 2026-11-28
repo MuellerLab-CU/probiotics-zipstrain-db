@@ -1,157 +1,122 @@
-# Build config (CPU only).
+# Run config for one database build (CPU, Slurm on CURC Alpine).
 #
-# Template: copy to run_build_cpu.local.yaml (gitignored), fill in CHANGE_ME, then
+# Copy to config/run_build_cpu.local.yaml (gitignored), fill in every CHANGE_ME,
+# then from the project root:
 #   sbatch --chdir="$PWD" slurms/run_snakemake.sbatch \
 #          --configfile config/run_build_cpu.local.yaml
 #
-# Output goes to <panel_db_dir>/<panel_name>/. Use a new panel_name for every
-# build: an existing directory's outputs count as up to date and are not rebuilt.
-#
-# WHAT CHANGED FROM run_build_gpu.yaml
-#
-# 1. No global all-vs-all and no dereplication. Those rules existed only to
-#    cluster the collection and pick one representative per cluster. Every
-#    included genome now goes into its group's store directly.
-#
-#    Why: a representative is not a safe stand-in for its cluster. popANI is a
-#    distance and distances add, so with a 99.999 clustering threshold a query
-#    essentially identical to a cluster MEMBER can sit up to two cluster radii
-#    from that member's REPRESENTATIVE:
-#        d(query, rep) <= d(query, member) + d(member, rep)
-#    On the first build that put 18 of 18 EVC001 samples just below the
-#    same-strain cutoff against their representative, while samples of the
-#    representative's own strain cleared it comfortably. The near-miss looked
-#    like weak evidence rather than a reference artifact, which is what made
-#    it dangerous.
-#
-#    Cost: within-group pairs are quadratic, and B. longum goes from ~240
-#    members to ~302 (~45k pairs). Against that, the deleted all-vs-all was
-#    ~327k pairs over the whole collection, so the build should come out
-#    FASTER overall.
-#
-# 2. ship_profiles decides what lands in the database's profiles/ directory.
+# Taxon-specific settings (GTDB taxa, QC thresholds, subspecies rules) are not
+# here: they are in the file named by taxon_config.
 
-panel_name: "CHANGE_ME"      # -> <panel_db_dir>/<panel_name>/; new for every build
+# ---- inputs and outputs: required, set these ------------------------------
+# Your genomes: one uncompressed FASTA per genome, named <assembly_accession>.fna,
+# plus a TSV with one row per genome (assembly_accession, assembly_level,
+# n_contigs, contig_n50, total_length, species; organism_name if
+# subspecies rules are used). Absolute paths.
+probiotics_dir:     "CHANGE_ME"
+candidate_metadata: "CHANGE_ME"
 
-root: "."
-
-# Taxon settings: GTDB taxa, reference tag, subspecies rules, genome-size QC bounds.
-taxon_config: "config/taxa/bifidobacterium.yaml"
+# The build goes to <panel_db_dir>/<panel_name>/, beside the shared
+# <panel_db_dir>/ref_db/. Use a new panel_name for every build: an existing
+# directory's outputs count as up to date and are not rebuilt.
 panel_db_dir: "CHANGE_ME"
+panel_name:   "CHANGE_ME"
 
-# ---- reference data -----------------------------------------------------
-# Built once into <panel_db_dir>/ref_db/ and shared by every build there:
-# GTDB species representatives for gtdb_taxa, downloaded from NCBI, plus the
-# CheckM2 database. The taxon (gtdb_taxa, reference_tag, ...) comes from taxon_config.
+taxon_config: "config/taxa/bifidobacterium.yaml"
+
+# ---- reference data -------------------------------------------------------
+# Downloaded once into <panel_db_dir>/ref_db/ and shared by every build there:
+# the GTDB species representatives for the taxon, fetched from NCBI, and the
+# CheckM2 database.
 gtdb_release: 232
 gtdb_release_dir: "232.0"
 gtdb_base_url: "https://data.ace.uq.edu.au/public/gtdb/data/releases"
-# NCBI API key, as a line `export NCBI_API_KEY=...` in a chmod 600 file. Optional.
+# Optional NCBI API key: a chmod 600 file holding `export NCBI_API_KEY=...`.
+# Without it NCBI throttles requests, but the download still works.
 ncbi_api_key_file: "~/.ncbi_api_key"
-# Stop if any requested accession is missing from the NCBI download.
+# Stop if any requested genome is missing from the NCBI download.
 allow_missing_reference_genomes: false
 
-# ---- stage 1: quality control -------------------------------------------
+# ---- 1. quality control ---------------------------------------------------
 # CheckM2 + tiering is the only quality gate: every included genome goes into
-# its group's store, so a fragmented assembly of the right strain can give a
-# misleadingly low popANI against a query that truly is that strain. The tier
-# thresholds are in taxon_config. Set run_checkm2: false and genome_list: to
-# reuse an already-scored included_genome_meta.tsv.
+# its group's store, so a fragmented assembly of the right strain could give a
+# misleadingly low popANI. The tier thresholds are in taxon_config.
+# To reuse an already-scored included_genome_meta.tsv instead, set
+# run_checkm2: false and genome_list: <path>.
 run_checkm2: true
-candidate_metadata: "CHANGE_ME"
-probiotics_dir:     "CHANGE_ME"
 checkm2_threads: 16
 checkm2_extension: ".fna"       # CheckM2 cannot read gzipped FASTA
 checkm2_force: true             # it refuses to reuse an output directory
 
-# ---- stage 2: reads -> profiles -----------------------------------------
-# GTDB IS LEFT UNTOUCHED, as before: no probiotic maps to B. animalis_B or the
-# two sp959* MAG references, so they are positive markers for their groups
-# rather than a source of ambiguity. Ambiguity is handled by excluding
-# PROBIOTIC genomes (presence_exclusions), which needs no re-mapping --
-# competitive mapping is per-sample, so dropping one sample changes nothing
-# about any other.
-
-# A catalogue entry, not a sample: one depth, one seed, nothing to replicate.
+# ---- 2. read simulation ---------------------------------------------------
+# A catalogue entry, not a sample: one depth, one seed, near-error-free reads
+# (ART art_illumina). HS25 supports reads up to 150 bp; a longer sim_read_len
+# needs a different sim_seqsys.
 build_depth: 100
 build_seed: 1
 error_free: true
-# Simulated reads (ART art_illumina): paired-end read length, fragment
-# (insert) size mean and sd, and ART's quality profile. HS25 supports reads up
-# to 150 bp; a longer sim_read_len needs a different sim_seqsys.
 sim_read_len: 150
 sim_frag_mean: 350
 sim_frag_sd: 50
 sim_seqsys: "HS25"
 
+# ---- 3. mapping -----------------------------------------------------------
+# Competitive mapping of each genome's reads to the GTDB reference. Keep -F 4
+# in samtools_view_flags: profiling expects mapped reads only.
 bowtie2_build_threads: 16
 bowtie2_threads: 8
 bowtie2_extra: ""
 samtools_sort_threads: 4
 samtools_sort_mem: "768M"
 samtools_view_flags: "-F 4"
+
+# ---- 4. profiling ---------------------------------------------------------
 profile_threads: 8
 
-ani_method: "popani"
-min_cov: 5
-
-# ---- stage 3: presence rules --------------------------------------------
-# Leave at 0. A ~0.55 breadth floor was considered and rejected: the marginal
-# secondary references carry 0.9-1.3 M co-coverable sites against the
-# primaries' 1.3-1.6 M, so low breadth there means "covers half a reference",
-# not "little evidence" -- and a floor drops both B. infantis hits (0.506,
-# 0.518), making both references single-present and stopping the
-# double-mapping rule from firing at all.
+# ---- 5. presence rules ----------------------------------------------------
+# GTDB is used as downloaded: references no probiotic maps to on its own (e.g.
+# B. animalis_B) stay in, as positive markers for their groups. Ambiguity is
+# handled by excluding probiotic genomes (presence_exclusions), which needs no
+# re-mapping.
+#
+# Leave at 0. A ~0.55 breadth floor was considered and rejected: secondary
+# references carry 0.9-1.3 M co-coverable sites against the primaries'
+# 1.3-1.6 M, so low breadth there means "covers half a reference", not "little
+# evidence" -- and such a floor drops both B. infantis hits (0.506, 0.518),
+# which stops the double-mapping rule from firing at all.
 presence_min_breadth: 0.0
 
-# ---- stage 4: per-species group stores and the database ------------------
-build_database: true
-
-# FROZEN INTO EVERY STORE. _validate_existing_matrix_run compares a later
-# run's min_cov, ani_method and calculate against the store's metadata and
-# raises on mismatch, so a store built for genome_ani under the block kernel
-# can never answer a query wanting max_identical_stretch. Not recoverable
-# later without rebuilding all 25 stores -- which is why it is anchor/all.
+# ---- 6. species-group stores ----------------------------------------------
+# One matrix store per GTDB reference group, holding every included genome that
+# hits it (not one representative per cluster: popANI is a distance, and a
+# query can sit up to two cluster radii from a member's representative).
+#
+# Frozen into every store: a later query must use the same min_cov, ani_method
+# and calculate, or zipstrain rejects the store, and changing them means
+# rebuilding every store.
+ani_method: "popani"
+min_cov: 5
 species_matrix_kernel: "anchor"
 species_calculate: "all"
-
-# CPU. numpy, not torch-cpu: one less moving part, and the stores are small.
-species_matrix_backend: "numpy"
-species_memory_limit_gb: 10
+species_matrix_backend: "numpy"   # CPU; the stores are small enough
+species_memory_limit_gb: 10       # zipstrain's own budget, below the job's memory
 species_threads: 32
-
-# A one-member group gets no store: there is no within-group pair to compute,
-# and typing against it is a single direct --method standard comparison.
-# NOTE this set shrinks now. Groups that were singletons only because their
-# cluster collapsed to one representative may now hold several genomes and get
-# a store, which means fewer --method standard fallbacks at typing time.
+# A one-member group gets no store: there is no within-group pair, and typing
+# against it is a single direct comparison.
 species_min_members: 2
-
-# Node-local disk for the per-group store builds. On the deleted all-vs-all
-# this took the run from hours to 37 minutes: the store build is many small
-# random writes and GPFS is the wrong filesystem for them. The same shape of
-# work happens per group, so the same treatment applies, with the result
-# copied back to the panel on success.
-#
-# The floor is small because a SCOPED store is well under a GB -- unlike the
-# 320 GB the unscoped all-vs-all needed. It is not zero because zipstrain also
-# stages profiles into the run directory.
+# Build each store on node-local disk and copy it back: the store build is many
+# small random writes, which GPFS handles badly. The floor leaves room for the
+# profiles zipstrain stages beside the store.
 compare_scratch: true
 compare_scratch_min_gb: 16
 
-# What the shipped database carries in profiles/:
-#   all             every included genome (~13 GB on this data)
-#   singletons_only only the members of groups with no store -- those are
-#                   typed with --method standard, which has no store to read
-#                   from and MUST have the profile file
-#   none            nothing (storeless groups' profiles are still forced in)
-#
-# singletons_only is the smallest setting that provably cannot break typing.
-# Whether a STORED group's member profiles are read when a query is appended
-# is not yet confirmed: `zipstrain utilities append-matrix-db` takes only a
-# directory of NEW profiles, which suggests they are not. Confirm that, then
-# this can stay as it is; if it turns out they are read, set `all`.
-#
-# Changing this is cheap: `rule database` is a copy step, so flipping the flag
-# and re-running that one rule costs minutes and does not touch the stores.
+# ---- 7. the database ------------------------------------------------------
+build_database: true
+# What the database ships in profiles/:
+#   singletons_only  only members of groups without a store (typed by direct
+#                    comparison, so they need their profile)
+#   all              every included genome (~13 GB)
+#   none             nothing beyond what storeless groups need
+# Appending a query to a store reads only the store, not its members'
+# profiles (tested with zipstrain 2.0.0), so singletons_only is sufficient.
 ship_profiles: "singletons_only"
