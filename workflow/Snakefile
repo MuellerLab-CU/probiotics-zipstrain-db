@@ -464,11 +464,8 @@ def check_sample_names(reads_csv, wildcards=None):
 
 
 # ----------------------------------------------------- bowtie2 / samtools --
-# The index is keyed to the REFERENCE, not to a run, so by default it lives
-# beside the reference and is built once ever rather than once per run.
-# `zipstrain map` put it under each output dir, which rebuilt the whole index
-# every time. Point bowtie2_index_dir somewhere writable if the reference's
-# directory is not.
+# The index belongs to the reference, not to a build, so it lives in ref_db and
+# is built once for every build that uses this reference.
 BT2_DIR    = REF_DIR / "bt2"
 BT2_PREFIX = BT2_DIR / REFERENCE.name
 BT2_EXT    = (".1.bt2", ".2.bt2", ".3.bt2", ".4.bt2", ".rev.1.bt2", ".rev.2.bt2")
@@ -792,10 +789,8 @@ rule merge_reads:
 rule bowtie2_index:
     """Build the Bowtie2 index once, for the reference, not for the run.
 
-    Lives beside the reference by default (see BT2_DIR) so every run against
-    the same database reuses it. `zipstrain map` kept the index under each
-    --output-dir and so rebuilt it on every run; that was the only reason
-    mapping had to be one big job.
+    Lives in ref_db (see BT2_DIR), so every build against the same reference
+    reuses it.
 
     NOTE on .bt2 vs .bt2l: bowtie2-build switches to the large-index format
     above ~4 Gbp of reference. The 151-rep Bifidobacterium database is ~336 Mb,

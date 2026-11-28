@@ -32,7 +32,7 @@
 # 2. ship_profiles decides what lands in the database's profiles/ directory.
 
 mode: build
-panel_name: "full_bifido_gtdb_r232_nodedup"      # -> panel_db/<panel_name>/
+panel_name: "CHANGE_ME"      # -> <panel_db_dir>/<panel_name>/; new for every build
 
 root: "."
 panel_db_dir: "CHANGE_ME"
