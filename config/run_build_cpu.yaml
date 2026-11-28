@@ -77,6 +77,13 @@ checkm2_force: true             # it refuses to reuse an output directory
 build_depth: 100
 build_seed: 1
 error_free: true
+# Simulated reads (ART art_illumina): paired-end read length, fragment
+# (insert) size mean and sd, and ART's quality profile. HS25 supports reads up
+# to 150 bp; a longer sim_read_len needs a different sim_seqsys.
+sim_read_len: 150
+sim_frag_mean: 350
+sim_frag_sd: 50
+sim_seqsys: "HS25"
 
 bowtie2_build_threads: 16
 bowtie2_threads: 8

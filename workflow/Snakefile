@@ -312,6 +312,13 @@ else:
     ERRFREE = bool(config.get("error_free", True))
     DO_DB      = bool(config.get("build_database", False))
 
+# Read simulation. These shape every alignment and profile, so they are config
+# (and go into the database manifest) rather than script defaults.
+SIM_READ_LEN  = int(config.get("sim_read_len", 150))
+SIM_FRAG_MEAN = int(config.get("sim_frag_mean", 350))
+SIM_FRAG_SD   = int(config.get("sim_frag_sd", 50))
+SIM_SEQSYS    = str(config.get("sim_seqsys", "HS25"))
+
 # build_compare / build_dereplicate are gone. Fail loudly rather than silently
 # ignoring them, so an old config is not reused in the belief that it still
 # dereplicates.
@@ -540,7 +547,8 @@ VIEW_FLAGS    = config.get("samtools_view_flags", "-F 4")
 
 def final_outputs():
     if MODE == "build":
-        out = [PROFILES / "profiles.csv", BASE / "manifest.tsv", REF_PROVENANCE]
+        out = [PROFILES / "profiles.csv", BASE / "manifest.tsv", REF_PROVENANCE,
+               FASTQ / "simulation_params.tsv"]
         if RUN_QC:
             out.append(INCLUDED_META)
         # The presence rules are the end of the analysis chain now that
@@ -582,7 +590,7 @@ wildcard_constraints:
 #   database           copies several GB of profiles
 # Running any of those on a login node is antisocial at best and OOM-killed by
 # the node's cgroup at worst. They are ordinary Slurm jobs with real memory.
-localrules: all, check_inputs, merge_reads, samples_table, profile_db, manifest, \
+localrules: all, check_inputs, merge_reads, simulation_params, samples_table, profile_db, manifest, \
             qc_preprocess, presence_exclusions, species_groups
 
 
@@ -634,7 +642,9 @@ rule checkm2:
     input:
         genomes  = GENOME_DIR,
         database = CHECKM2_DB if CHECKM2_DB else [],
-        inputs_ok = QC / "input_check.tsv",
+        # ancient(): re-checking unchanged inputs must not rerun the 12 h job;
+        # a real change to the genomes reaches CheckM2 through `genomes`.
+        inputs_ok = ancient(QC / "input_check.tsv"),
     output:
         report = CHECKM2_REPORT,
     params:
@@ -771,7 +781,12 @@ rule simulate:
     cannot be scheduled before qc_preprocess has decided which genomes exist.
     """
     input:
-        genomes = lambda w: genome_list_path(w),
+        # The genome's own FASTA, so changing it reruns this genome only.
+        # check_inputs guarantees the exact <accession><ext> name.
+        genome  = lambda w: GENOME_DIR / f"{restore_version_dot(w.acc_s)}{CHECKM2_EXT}",
+        # Orders this after qc_preprocess. ancient(): a rewritten table must not
+        # rerun every genome; genomes added or dropped change the job list instead.
+        genomes = ancient(lambda w: genome_list_path(w)),
     output:
         shard = SHARDS / "{acc_s}.csv",
         r1 = expand(str(FASTQ / "{{acc_s}}__s{seed}__d{dt}_1.fq.gz"),
@@ -782,12 +797,12 @@ rule simulate:
         # Derived from the wildcard, not looked up in a table: under QC there is
         # no accession table at DAG time, and flatten/restore is bijective for
         # NCBI accessions.
-        acc     = lambda w: restore_version_dot(w.acc_s),
-        gdir    = GENOME_DIR,
         out     = FASTQ,
         depths  = DEPTHS,
         seeds   = SEEDS,
         errfree = "--error-free" if ERRFREE else "",
+        reads   = (f"--read-len {SIM_READ_LEN} --frag-mean {SIM_FRAG_MEAN} "
+                   f"--frag-sd {SIM_FRAG_SD} --seqsys {SIM_SEQSYS}"),
         scripts = SCRIPTS,
     threads: 8          # ART is single-threaded; these drive the ladder's pigz
     benchmark:
@@ -799,21 +814,13 @@ rule simulate:
     shell:
         r"""
         mkdir -p {params.out} $(dirname {output.shard}) $(dirname {log})
-        shopt -s nullglob
-        HITS=({params.gdir}/{params.acc}*.fna {params.gdir}/{params.acc}*.fna.gz)
-        shopt -u nullglob
-        if [ ${{#HITS[@]}} -ne 1 ]; then
-            echo "ERROR: '{params.acc}' matched ${{#HITS[@]}} files in {params.gdir}" >&2
-            printf '  %s\n' "${{HITS[@]##*/}}" >&2
-            exit 1
-        fi
         python3 -I {params.scripts}/02c_simulate_sweep.py \
-            --genome    "${{HITS[0]}}" \
+            --genome    {input.genome} \
             --outdir    {params.out} \
             --reads-csv {output.shard} \
             --depths    {params.depths} \
             --seeds     {params.seeds} \
-            {params.errfree} > {log} 2>&1
+            {params.reads} {params.errfree} > {log} 2>&1
         """
 
 
@@ -848,6 +855,44 @@ rule merge_reads:
         # names the simulator actually produced.
         check_sample_names(output.merged)
         print(f"{len(rows)} samples from {len(input.shards)} genomes")
+
+
+rule simulation_params:
+    """Record how the reads were simulated, for the database manifest.
+
+    Every setting is a param, so changing one reruns this rule as well as the
+    simulation. Each genome's ART seed is derived from sim_seed and the
+    accession, so sim_seed plus the pipeline commit reproduces every read.
+    """
+    output:
+        FASTQ / "simulation_params.tsv",
+    params:
+        depth   = DEPTHS,
+        seed    = SEEDS,
+        errfree = str(ERRFREE).lower(),
+        readlen = SIM_READ_LEN,
+        fmean   = SIM_FRAG_MEAN,
+        fsd     = SIM_FRAG_SD,
+        seqsys  = SIM_SEQSYS,
+    conda:
+        ENV_SIMULATE
+    shell:
+        r"""
+        # art_illumina without arguments prints its usage and exits non-zero.
+        v=$({{ art_illumina || true; }} 2>&1 | sed -n 's/.*Version \([0-9][0-9.]*\).*/\1/p' | sed -n 1p)
+        [ -n "$v" ] || {{ echo "ERROR: could not read the art_illumina version" >&2; exit 1; }}
+        printf '%s\t%s\n' \
+            sim_tool art_illumina \
+            sim_tool_version "$v" \
+            sim_seqsys {params.seqsys} \
+            sim_read_len {params.readlen} \
+            sim_frag_mean {params.fmean} \
+            sim_frag_sd {params.fsd} \
+            sim_depth {params.depth} \
+            sim_seed {params.seed} \
+            sim_error_free {params.errfree} > {output}.tmp
+        mv {output}.tmp {output}
+        """
 
 
 rule bowtie2_index:

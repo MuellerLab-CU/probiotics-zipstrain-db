@@ -233,8 +233,6 @@ def main() -> None:
                          "profiles, not for the sweep)")
     ap.add_argument("--keep-maxdepth-fastq", action="store_true",
                     help="keep the uncompressed ART output (debugging)")
-    ap.add_argument("--force", action="store_true",
-                    help="redo genomes that already have a .done marker")
     args = ap.parse_args()
  
     if not shutil.which(args.art):
@@ -286,8 +284,6 @@ def main() -> None:
             work.append((a, g, prow))
  
     args.outdir.mkdir(parents=True, exist_ok=True)
-    done_dir = args.outdir / ".done"
-    done_dir.mkdir(exist_ok=True)
     tmp_dir = args.outdir / ".art_tmp"
     tmp_dir.mkdir(exist_ok=True)
  
@@ -300,28 +296,12 @@ def main() -> None:
  
     rows: list[dict] = []
  
-    # Everything that changes the reads goes into the marker name, so adding
-    # seeds later is incremental (finished ones are skipped) while changing a
-    # read-generation parameter correctly forces a redo.
-    cfg = derived_seed(args.depths, args.seqsys, args.read_len, args.frag_mean,
-                       args.frag_sd, int(args.error_free))
-    cfg_tag = f"{cfg:08x}"
- 
+    # Always simulates: whether a genome needs (re)doing is the workflow's
+    # decision, so there is no resume marker here to disagree with it.
     for acc, genome, prow in work:
         print(f"  {acc}  {prow.get('species_subsp','')}  "
               f"({prow.get('tier','')}, {prow.get('n_contigs','?')} contigs)")
         for seed in seeds:
-            marker = done_dir / f"{sanitize(acc)}_s{seed}_{cfg_tag}.done"
-            if marker.exists() and not args.force:
-                print(f"    seed {seed} already done -- skipping "
-                      f"(delete {marker.name} to redo)")
-                for d in depths:
-                    sn = sample_name(acc, seed, d)
-                    rows.append({"sample_name": sn,
-                                 "reads1": str((args.outdir / f"{sn}_1.fq.gz").resolve()),
-                                 "reads2": str((args.outdir / f"{sn}_2.fq.gz").resolve())})
-                continue
- 
             prefix = tmp_dir / f"{sanitize(acc)}_s{seed}_"
             r1, r2 = Path(f"{prefix}1.fq"), Path(f"{prefix}2.fq")
             run_art(args.art, genome, prefix, max_depth,
@@ -337,7 +317,6 @@ def main() -> None:
             if not args.keep_maxdepth_fastq:
                 r1.unlink(missing_ok=True)
                 r2.unlink(missing_ok=True)
-            marker.touch()
  
     reads_csv = args.reads_csv or (args.outdir / "reads.csv")
     reads_csv.parent.mkdir(parents=True, exist_ok=True)
