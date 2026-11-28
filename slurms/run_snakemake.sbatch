@@ -247,7 +247,9 @@ fi
 # that ran in a conda env looks changed and is planned for a rerun.
 if [[ "$DRY" == "1" ]]; then
     echo "--- dry run (nothing will be submitted) ---"
-    "${SM[@]}" --cores 1 -n -p --sdm conda "${EXTRA[@]+"${EXTRA[@]}"}"
+    # --sdm takes several values, so it must be followed by another option:
+    # placed last it would swallow the targets as deployment methods.
+    "${SM[@]}" --sdm conda --cores 1 -n -p "${EXTRA[@]+"${EXTRA[@]}"}"
     exit 0
 fi
 
