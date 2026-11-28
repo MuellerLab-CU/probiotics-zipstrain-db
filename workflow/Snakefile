@@ -61,7 +61,15 @@ if DeploymentMethod.CONDA not in workflow.deployment_settings.deployment_method:
                         "Without it every conda job looks changed and would be rerun.")
 
 ROOT       = Path(config.get("root", ".")).resolve()
-SCRIPTS    = ROOT / "scripts"
+# Project files are addressed from the project root, where Snakemake runs (the
+# launcher's --chdir); only external inputs are absolute. Note for params in
+# general: Snakemake records str/int params as rerun triggers but not Path
+# objects, so a param holding an absolute path *string* (like the NCBI key file
+# once was) makes jobs rerun when that path changes.
+SCRIPTS    = Path(config.get("root", ".")) / "scripts"
+if not (SCRIPTS / "qc_preprocess.py").is_file():
+    raise WorkflowError(f"{SCRIPTS}/ not found from {Path.cwd()}: run Snakemake from the "
+                        f"project root (the launcher does this with --chdir).")
 
 # ---- taxon settings ------------------------------------------------------
 # Everything specific to the taxon lives in config/taxa/<taxon>.yaml, named by
@@ -105,7 +113,8 @@ GENOME_DIR = Path(config["probiotics_dir"])
 
 # ---- reference data (rules/refdata.smk) ----------------------------------
 # ref_db sits beside the builds under panel_db_dir and is shared by all of them.
-PANEL_DB_DIR = Path(config.get("panel_db_dir", ROOT / "panel_db"))
+# Absolute if set in the config; otherwise panel_db/ in the working directory.
+PANEL_DB_DIR = Path(config.get("panel_db_dir", "panel_db"))
 REF_DB       = PANEL_DB_DIR / "ref_db"
 GTDB_RELEASE = str(config["gtdb_release"])
 REF_TAG      = str(config["reference_tag"])

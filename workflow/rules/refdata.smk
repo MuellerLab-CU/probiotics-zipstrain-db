@@ -25,7 +25,10 @@ GTDB_TAXA = config["gtdb_taxa"]
 if isinstance(GTDB_TAXA, str):
     GTDB_TAXA = [GTDB_TAXA]
 GTDB_SPLIT = bool(config.get("gtdb_include_split_taxa", False))
-NCBI_KEY_FILE = os.path.expanduser(config.get("ncbi_api_key_file", "~/.ncbi_api_key"))
+# Read inside the ncbi_genomes command, not passed as a param: the key file is
+# a personal setting that does not affect the data, so changing it must never
+# make Snakemake re-download.
+config.setdefault("ncbi_api_key_file", "~/.ncbi_api_key")
 ALLOW_MISSING_REF = bool(config.get("allow_missing_reference_genomes", False))
 
 GTDB_TABLES = GTDB_DIR / "tables"
@@ -111,7 +114,6 @@ rule ncbi_genomes:
         info = protected(NCBI_INFO),
     params:
         root = NCBI_DIR,
-        keyfile = shlex.quote(NCBI_KEY_FILE),
     conda:
         ENV_REFDATA_SMK
     retries: 3
@@ -126,12 +128,14 @@ rule ncbi_genomes:
         r"""
         mkdir -p $(dirname {log}) {params.root}
         : > {log}
-        if [ -f {params.keyfile} ]; then source {params.keyfile}; fi
+        keyfile={config[ncbi_api_key_file]:q}
+        keyfile="${{keyfile/#\~/$HOME}}"
+        if [ -f "$keyfile" ]; then source "$keyfile"; fi
         if [ -n "${{NCBI_API_KEY:-}}" ]; then
             export NCBI_API_KEY
             echo "NCBI API key: set (${{#NCBI_API_KEY}} chars)" >> {log}
         else
-            echo "WARNING: no NCBI API key ({params.keyfile}); NCBI throttles to ~3 req/s" >> {log}
+            echo "WARNING: no NCBI API key ($keyfile); NCBI throttles to ~3 req/s" >> {log}
         fi
         mask=${{NCBI_API_KEY:-no-key-set}}
         rm -rf {params.root}/ncbi_dataset {params.root}/reps.zip
