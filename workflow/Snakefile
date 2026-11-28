@@ -548,7 +548,7 @@ VIEW_FLAGS    = config.get("samtools_view_flags", "-F 4")
 def final_outputs():
     if MODE == "build":
         out = [PROFILES / "profiles.csv", BASE / "manifest.tsv", REF_PROVENANCE,
-               FASTQ / "simulation_params.tsv"]
+               FASTQ / "simulation_params.tsv", MAPPED / "mapping_params.tsv"]
         if RUN_QC:
             out.append(INCLUDED_META)
         # The presence rules are the end of the analysis chain now that
@@ -590,7 +590,7 @@ wildcard_constraints:
 #   database           copies several GB of profiles
 # Running any of those on a login node is antisocial at best and OOM-killed by
 # the node's cgroup at worst. They are ordinary Slurm jobs with real memory.
-localrules: all, check_inputs, merge_reads, simulation_params, samples_table, profile_db, manifest, \
+localrules: all, check_inputs, merge_reads, simulation_params, mapping_params, samples_table, profile_db, manifest, \
             qc_preprocess, presence_exclusions, species_groups
 
 
@@ -899,7 +899,8 @@ rule bowtie2_index:
     input:
         reference = REFERENCE,
     output:
-        idx = multiext(str(BT2_PREFIX), *BT2_EXT),
+        # Shared reference data in ref_db, like the reference itself.
+        idx = protected(multiext(str(BT2_PREFIX), *BT2_EXT)),
     params:
         prefix = BT2_PREFIX,
     threads: int(config.get("bowtie2_build_threads", 16))
@@ -946,7 +947,10 @@ rule bowtie2_map:
         # names, so one cheap local job fails before every mapping job is
         # submitted against bad input. The cost is that mapping cannot overlap
         # simulation; merge_reads is a localrule, so that is seconds.
-        reads = FASTQ / "reads.csv",
+        # ancient(): reads.csv lists every sample, so adding one genome rewrites
+        # it; that must not remap every sample. Each BAM's real inputs are its
+        # own FASTQs and the index.
+        reads = ancient(FASTQ / "reads.csv"),
     output:
         bam = MAPPED / "{sample}.bam",
         bai = MAPPED / "{sample}.bam.bai",
@@ -976,9 +980,40 @@ rule bowtie2_map:
               {params.extra} --threads {threads} \
             | samtools view -bS {params.view_flags} - \
             | samtools sort -@ {params.sort_threads} -m {params.sort_mem} \
-                  -o {output.bam} -
+                  -O bam -o {output.bam}.tmp -
+          # Renamed only once complete and readable, so an interrupted job never
+          # leaves a truncated BAM under the final name.
+          samtools quickcheck {output.bam}.tmp
+          mv {output.bam}.tmp {output.bam}
           samtools index {output.bam}
         }} 2> {log}
+        """
+
+
+rule mapping_params:
+    """Record the aligner versions and options, for the database manifest.
+
+    The bowtie2 version changes alignments, which changes profiles and popANI.
+    """
+    output:
+        MAPPED / "mapping_params.tsv",
+    params:
+        extra = shlex.quote(BT2_EXTRA.strip() or "none"),
+        view  = shlex.quote(VIEW_FLAGS),
+    conda:
+        ENV_ZIPSTRAIN
+    shell:
+        r"""
+        bt=$(bowtie2 --version | sed -n '1s/.* version \([0-9][0-9.]*\).*/\1/p')
+        st=$(samtools --version | sed -n '1s/^samtools \([0-9][0-9.]*\).*/\1/p')
+        [ -n "$bt" ] && [ -n "$st" ] || {{ echo "ERROR: could not read bowtie2/samtools versions" >&2; exit 1; }}
+        printf '%s\t%s\n' \
+            bowtie2_version "$bt" \
+            samtools_version "$st" \
+            bowtie2_mode "bowtie2 defaults (end-to-end, --sensitive, best alignment per read) unless bowtie2_extra_args overrides them" \
+            bowtie2_extra_args {params.extra} \
+            samtools_view_flags {params.view} > {output}.tmp
+        mv {output}.tmp {output}
         """
 
 
