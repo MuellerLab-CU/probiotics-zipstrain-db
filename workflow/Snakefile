@@ -46,6 +46,7 @@
 
 import csv
 import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -78,8 +79,22 @@ if MODE == "test":
 ROOT       = Path(config.get("root", ".")).resolve()
 SCRIPTS    = ROOT / "scripts"
 GENOME_DIR = Path(config["probiotics_dir"])
-REFERENCE  = Path(config["reference_fasta"])
-STB        = Path(config["reference_stb"])
+
+# ---- reference data (rules/refdata.smk) ----------------------------------
+# ref_db sits beside the builds under panel_db_dir and is shared by all of them.
+PANEL_DB_DIR = Path(config.get("panel_db_dir", ROOT / "panel_db"))
+REF_DB       = PANEL_DB_DIR / "ref_db"
+GTDB_RELEASE = str(config["gtdb_release"])
+REF_TAG      = str(config["reference_tag"])
+if not re.fullmatch(r"[A-Za-z0-9_-]+", REF_TAG):
+    raise WorkflowError(f"reference_tag must be letters, digits, _ or -, got {REF_TAG!r}")
+GTDB_DIR       = REF_DB / f"gtdb_r{GTDB_RELEASE}"
+REF_DIR        = GTDB_DIR / REF_TAG
+REFERENCE      = REF_DIR / f"{REF_TAG}_gtdb_r{GTDB_RELEASE}.fna"
+STB            = REF_DIR / f"{REF_TAG}_gtdb_r{GTDB_RELEASE}.stb"
+GTDB_TAXONOMY  = REF_DIR / f"{REF_TAG}_reps_r{GTDB_RELEASE}.tsv"
+REF_PROVENANCE = REF_DIR / "refdata_provenance.tsv"
+CHECKM2_DB     = REF_DB / "checkm2" / "CheckM2_database" / "uniref100.KO.1.dmnd"
 # Per-rule environments; Snakemake builds them from these files
 # (software-deployment-method: conda in the profile).
 ENV_ZIPSTRAIN = "envs/zipstrain.yaml"
@@ -131,7 +146,6 @@ COMPARE_SCRATCH_MIN_GB = int(config.get("compare_scratch_min_gb", 16))
 # rebuilt without paying the 12 h CheckM2 job again.
 RUN_QC       = bool(config.get("run_checkm2", True)) and MODE == "build"
 CANDIDATES   = Path(config["candidate_metadata"]) if config.get("candidate_metadata") else None
-CHECKM2_DB   = config.get("checkm2_database")
 CHECKM2_EXT  = config.get("checkm2_extension", ".fna")
 CHECKM2_FORCE = bool(config.get("checkm2_force", True))
 SUBSP_RULES  = config.get("subspecies_rules")
@@ -147,11 +161,6 @@ if RUN_QC:
             "`candidate_metadata` is required (reviewed_candidates.tsv).\n"
             "  Set run_checkm2: false and supply genome_list to use a "
             "pre-scored panel instead.")
-    if not CHECKM2_DB:
-        raise WorkflowError(
-            "run_checkm2 is on but `checkm2_database` is unset. CheckM2 needs "
-            "its DIAMOND database path (--database_path) and fails inside the "
-            "job otherwise, after it has been queued.")
 
 # ---- presence ------------------------------------------------------------
 # Optional: a breadth floor on presence calls. Default 0 (off) and it should
@@ -163,7 +172,6 @@ PRESENCE_MIN_BREADTH = float(config.get("presence_min_breadth", 0.0))
 # Metadata tables. The taxonomy one is optional (it only annotates the stats
 # table); the sample one is the genome universe, and under RUN_QC it is produced
 # by the checkpoint rather than configured.
-GTDB_TAXONOMY = config.get("gtdb_taxonomy")
 
 # ---- per-species group stores -------------------------------------------
 # These are the ONLY compare in the pipeline now, and the query-time artifact.
@@ -233,7 +241,7 @@ if False:           # mode: test is refused at the top of this file
     DO_DB      = False
 else:
     NAME    = config["panel_name"]
-    BASE    = Path(config.get("panel_db_dir", ROOT / "panel_db")) / NAME
+    BASE    = PANEL_DB_DIR / NAME
     # One depth, one seed. A panel entry is a catalogue record, not a sample --
     # there is nothing to replicate and no depth to sweep.
     DEPTHS  = as_csv(config.get("build_depth"), "50")
@@ -461,7 +469,7 @@ def check_sample_names(reads_csv, wildcards=None):
 # `zipstrain map` put it under each output dir, which rebuilt the whole index
 # every time. Point bowtie2_index_dir somewhere writable if the reference's
 # directory is not.
-BT2_DIR    = Path(config.get("bowtie2_index_dir", REFERENCE.parent / "bt2"))
+BT2_DIR    = REF_DIR / "bt2"
 BT2_PREFIX = BT2_DIR / REFERENCE.name
 BT2_EXT    = (".1.bt2", ".2.bt2", ".3.bt2", ".4.bt2", ".rev.1.bt2", ".rev.2.bt2")
 
@@ -474,7 +482,7 @@ VIEW_FLAGS    = config.get("samtools_view_flags", "-F 4")
 
 def final_outputs():
     if MODE == "build":
-        out = [PROFILES / "profiles.csv", BASE / "manifest.tsv"]
+        out = [PROFILES / "profiles.csv", BASE / "manifest.tsv", REF_PROVENANCE]
         if RUN_QC:
             out.append(INCLUDED_META)
         # The presence rules are the end of the analysis chain now that
@@ -523,6 +531,10 @@ localrules: all, merge_reads, samples_table, profile_db, manifest, \
 rule all:
     input:
         final_outputs(),
+
+
+# After `rule all`, which must stay the first rule: it is the default target.
+include: "rules/refdata.smk"
 
 
 # ============================================================ 1. quality QC ==

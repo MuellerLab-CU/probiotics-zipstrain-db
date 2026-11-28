@@ -37,6 +37,21 @@ panel_name: "full_bifido_gtdb_r232_nodedup"      # -> panel_db/<panel_name>/
 root: "."
 panel_db_dir: "CHANGE_ME"
 
+# ---- reference data -----------------------------------------------------
+# Built once into <panel_db_dir>/ref_db/ and shared by every build there:
+# GTDB species representatives for gtdb_taxa, downloaded from NCBI, plus the
+# CheckM2 database. Give each distinct taxon set its own reference_tag.
+gtdb_release: 232
+gtdb_release_dir: "232.0"
+gtdb_base_url: "https://data.ace.uq.edu.au/public/gtdb/data/releases"
+gtdb_taxa: ["g__Bifidobacterium"]
+gtdb_include_split_taxa: false
+reference_tag: "bifidobacterium"
+# NCBI API key, as a line `export NCBI_API_KEY=...` in a chmod 600 file. Optional.
+ncbi_api_key_file: "~/.ncbi_api_key"
+# Stop if any requested accession is missing from the NCBI download.
+allow_missing_reference_genomes: false
+
 # ---- stage 1: quality control -------------------------------------------
 # UNCHANGED, and now carrying more weight. Representative selection used to
 # pick the best assembly per cluster on completeness and contamination, which
@@ -47,7 +62,6 @@ panel_db_dir: "CHANGE_ME"
 run_checkm2: true
 candidate_metadata: "CHANGE_ME"
 probiotics_dir:     "CHANGE_ME"
-checkm2_database:   "CHANGE_ME"
 checkm2_threads: 16
 checkm2_extension: ".fna"       # CheckM2 cannot read gzipped FASTA
 checkm2_force: true             # it refuses to reuse an output directory
@@ -61,10 +75,6 @@ qc_min_completeness: 95.0
 qc_max_contamination: 5.0
 
 # ---- stage 2: reads -> profiles -----------------------------------------
-reference_fasta: "CHANGE_ME"
-reference_stb:   "CHANGE_ME"
-gtdb_taxonomy:   "CHANGE_ME"
-
 # GTDB IS LEFT UNTOUCHED, as before: no probiotic maps to B. animalis_B or the
 # two sp959* MAG references, so they are positive markers for their groups
 # rather than a source of ambiguity. Ambiguity is handled by excluding
