@@ -2,45 +2,28 @@
 """Turn the candidate table + a CheckM2 report into the included-genome metadata
 the rest of the pipeline keys on.
 
-Replaces the two-script sequence checkm2_out_format_drep.py -> preprocess_drep.py.
-Three things changed in the merge, each for a reason:
+Writes included_genome_meta.tsv, excluded_genome_meta.tsv (with an
+exclusion_reason per genome) and qc_summary.tsv. Nothing in the genome folder is
+moved or deleted: exclusion is a row in a table.
 
-1. IT NO LONGER MOVES FASTA FILES.  preprocess_drep.py relocated every rejected
-   genome out of the input directory with shutil.move. Inside a workflow that is
-   fatal in two ways: re-running raises FileNotFoundError because the file is
-   already gone, and it destroys the ability to re-run at a different quality
-   cut, because the inputs no longer exist where they were. Nothing here writes
-   to the genome directory. Exclusion is expressed as a row in
-   excluded_genome_meta.tsv, and the simulate rule selects genomes by accession,
-   so an excluded genome is simply never simulated.
+Adds, per genome:
+  checkm2_completeness, checkm2_contamination  CheckM2's own values; any NCBI
+                                               checkm_* columns are left as given
+  species_subsp       from --subspecies-rules, else a copy of species
+  strain_name         user_strain_name, else strain, else the accession; NCBI
+                      placeholders such as 'missing' count as no name
+  strain_name_source  which of those three was used
+  tier_checkm2        Tier1, Tier2 or Rejected
 
-2. CHECKM2's OWN NUMBERS ARE CARRIED THROUGH.  preprocess_drep.py merged back
-   only `tier_checkm2`, so included_genome_meta.tsv kept NCBI-reported
-   checkm_completeness -- null for 12 of 809 -- and the CheckM2 values that
-   decided the tiering were discarded. Representative selection then ranked on
-   a column that is both a different method and partly missing. Both CheckM2
-   columns are now emitted as checkm2_completeness / checkm2_contamination, and
-   the NCBI columns are left untouched beside them.
-
-3. SUBSPECIES RULES ARE DATA, NOT CODE.  The original hardcoded fifteen
-   Bifidobacterium subspecies cases. They now come from a TSV so this script --
-   and the workflow around it -- stays taxon-agnostic. Without the file,
-   species_subsp is a copy of species and the run says so.
-
-TIERING is unchanged in substance (the thresholds are Barry's), but every bound
-is a parameter rather than a literal, so a different taxon needs no edit here:
-
-  Tier1  assembly_level in {Complete Genome, Chromosome}
-         AND n_contigs <= 3 AND contig_n50 >= 1.7 Mb
-         AND 1.7 Mb <= total_length <= 3.3 Mb
-  Tier2  n_contigs <= 250 AND contig_n50 >= 20 kb
-         AND 1.7 Mb <= total_length <= 3.3 Mb
-         AND completeness >= 95 AND contamination <= 5
+Tiering (all bounds are arguments; the pipeline takes them from the taxon file):
+  Tier1  assembly_level in --complete-levels, <= --tier1-max-contigs contigs,
+         N50 >= --tier1-min-n50, length within --min/--max-length
+  Tier2  <= --tier2-max-contigs, N50 >= --tier2-min-n50, length within bounds,
+         completeness >= --min-completeness, contamination <= --max-contamination
   else   Rejected
 
-Note that Tier1 does not test completeness or contamination. That is deliberate
-and matches the original: a closed genome at 1-3 contigs with a plausible length
-is being judged on assembly structure, not on a marker-gene estimate.
+Tier1 does not test completeness or contamination: a closed genome with a
+plausible length is judged on assembly structure, not a marker-gene estimate.
 """
 
 from __future__ import annotations

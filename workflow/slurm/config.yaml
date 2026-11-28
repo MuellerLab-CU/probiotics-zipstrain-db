@@ -52,7 +52,7 @@ set-resources:
   # CheckM2 loads a DIAMOND database and a lightgbm model once and amortises
   # both across the input, so 820 one-genome jobs pay that setup 820 times.
   - checkm2:mem_mb=32000
-  - checkm2:runtime=720                                    # 12 h
+  - checkm2:runtime=1440                                   # 24 h, the cpu-normal maximum; no retry if it is hit
 
   # qc_preprocess is a localrule -- a merge and a few vectorised comparisons
   # over ~800 rows. It needs no Slurm entry.

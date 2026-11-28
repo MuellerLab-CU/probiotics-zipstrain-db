@@ -12,7 +12,7 @@ gtdb_include_split_taxa: true
 reference_tag: "bifidobacterium_split"
 
 # Optional: species/marker/label rules giving species_subsp.
-subspecies_rules: "config/subspecies_rules_bifidobacterium.tsv"
+subspecies_rules: "config/taxa/bifidobacterium_subspecies.tsv"
 
 # ---- QC: what counts as a good genome of this taxon -----------------------
 # Tier1: assembly level in qc_complete_levels, <= qc_tier1_max_contigs,

@@ -617,17 +617,11 @@ rule check_inputs:
 
 
 rule checkm2:
-    """Score every candidate genome. One job over the whole directory.
+    """Score every candidate genome in one job over the whole folder.
 
-    MEASURED by Barry at 32 GB / 16 cores / well under 12 h for ~820
-    Bifidobacterium genomes, which is what the resources in workflow/slurm are
-    set from. Scattering it per genome would be wrong: CheckM2 loads a DIAMOND
-    database and a lightgbm model once and amortises both across the input, so
-    820 one-genome jobs would pay that setup 820 times.
-
-    --force because CheckM2 refuses to write into an existing output directory,
-    which would make every re-run fail on a directory the previous attempt
-    created. Snakemake already decides whether this rule needs to run.
+    One job, not one per genome: CheckM2 loads its DIAMOND database and models
+    once and amortises them across the input. --force because CheckM2 refuses
+    an existing output directory, which a failed attempt leaves behind.
     """
     input:
         genomes  = GENOME_DIR,
@@ -650,23 +644,10 @@ rule checkm2:
     shell:
         r"""
         mkdir -p $(dirname {log}) $(dirname {params.outdir})
-        # Fail here, with the pattern named, rather than letting CheckM2 report
-        # an empty input set as a successful run over nothing.
-        #
-        # `-print -quit`, NEVER `| head -n 1`. With `head` the pipeline is
-        #     find ... | head -n 1 | wc -l
-        # and head exits after one line, so find takes SIGPIPE while still
-        # writing the remaining names. `set -o pipefail` then makes the pipeline
-        # status 141, and because this sits in a command substitution `set -e`
-        # aborts the rule RIGHT HERE, silently -- no message, no {log} (the
-        # redirect is on the checkm2 line below), no output directory, and Slurm
-        # reporting only "Reason: Unknown".
-        #
-        # It is load-dependent, which is what makes it vicious: with two input
-        # files find finishes before head closes the pipe and everything works.
-        # It needs a few hundred files to fire, i.e. only ever in the real run.
-        # `-quit` makes find stop itself after the first match, so there is no
-        # second writer and no pipe at all.
+        # Otherwise CheckM2 reports an empty input set as a successful run.
+        # `-print -quit`, never `| head -n 1`: head exits early, find gets
+        # SIGPIPE, and pipefail aborts the rule silently -- but only with
+        # hundreds of files, i.e. only in the real run.
         first=$(find {input.genomes} -maxdepth 1 -name "*{params.ext}" -print -quit)
         if [ -z "$first" ]; then
             echo "ERROR: no *{params.ext} files in {input.genomes}" >&2
@@ -675,18 +656,11 @@ rule checkm2:
             echo "       checkm2_extension to what is actually there." >&2
             exit 1
         fi
-        # PYTHONUNBUFFERED: Python block-buffers stderr when it is redirected to
-        # a file, so a process killed by the OOM killer or by Slurm loses
-        # everything still in the buffer and leaves {log} at ZERO BYTES -- which
-        # reads as "CheckM2 said nothing" when in fact it said plenty and was
-        # then shot. Unbuffered output costs nothing here and makes a kill
-        # diagnosable.
+        # Unbuffered, so a job killed by Slurm or the OOM killer does not leave
+        # an empty {log}.
         export PYTHONUNBUFFERED=1
-
-        # CheckM2 keeps a SECOND log of its own, inside --output-directory
-        # (bin/checkm2 installs a FileHandler there after argument handling).
-        # That one is flushed per record, so it survives a kill. Surface it on
-        # failure, because it is the only log that will have content.
+        # CheckM2's own log in the output directory survives a kill; it is
+        # shown on failure because it may be the only log with content.
         rc=0
         checkm2 predict \
             --threads {threads} \
@@ -719,19 +693,15 @@ rule checkm2:
 
 
 checkpoint qc_preprocess:
-    """CHECKPOINT -- tier the candidates and fix the genome universe.
+    """CHECKPOINT -- tier the candidates and fix the genome set.
 
-    A checkpoint rather than a plain rule because its output DEFINES the sample
-    list that simulate, bowtie2_map and profile_one are scattered over, and
-    Snakemake expands those from path strings before any job runs. Nothing
-    downstream can be enumerated until this has executed.
+    A checkpoint because its output defines the sample list that simulate,
+    bowtie2_map and profile_one are scattered over, which Snakemake cannot
+    enumerate before this has run.
 
-    Replaces checkm2_out_format_drep.py + preprocess_drep.py. The important
-    behavioural change is that NO FASTA IS MOVED: the original relocated every
-    rejected genome out of the input directory, which made a second run fail on
-    the files it had already moved and destroyed the ability to re-tier at a
-    different cut. Exclusion is a row in excluded_genome_meta.tsv, and the
-    genome list derived from the included table is what the DAG honours.
+    The genome folder is never modified: exclusion is a row in
+    excluded_genome_meta.tsv, so the inputs stay intact for a re-run at a
+    different cut.
     """
     input:
         candidates = CANDIDATES if CANDIDATES else [],

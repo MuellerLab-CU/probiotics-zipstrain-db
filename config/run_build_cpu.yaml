@@ -53,12 +53,11 @@ ncbi_api_key_file: "~/.ncbi_api_key"
 allow_missing_reference_genomes: false
 
 # ---- stage 1: quality control -------------------------------------------
-# UNCHANGED, and now carrying more weight. Representative selection used to
-# pick the best assembly per cluster on completeness and contamination, which
-# implicitly kept poor assemblies out of the panel. Without dereplication a
-# fragmented assembly of the right strain is in the store on its own merits,
-# and a thin profile can produce a misleadingly low popANI against a query
-# that genuinely is that strain. CheckM2 is the only thing guarding that now.
+# CheckM2 + tiering is the only quality gate: every included genome goes into
+# its group's store, so a fragmented assembly of the right strain can give a
+# misleadingly low popANI against a query that truly is that strain. The tier
+# thresholds are in taxon_config. Set run_checkm2: false and genome_list: to
+# reuse an already-scored included_genome_meta.tsv.
 run_checkm2: true
 candidate_metadata: "CHANGE_ME"
 probiotics_dir:     "CHANGE_ME"

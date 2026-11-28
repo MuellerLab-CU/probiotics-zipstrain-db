@@ -3,13 +3,9 @@ species	marker	label
 # literal -- not a regex), call the genome `label`. A row with an EMPTY marker is
 # that species' catch-all and is applied only after every marked rule for the
 # same species has failed, so order within a species does not matter. A genome
-# matching no rule keeps its `species` value as species_subsp.
-#
-# This reproduces preprocess_drep.py's case_when with one deliberate difference:
-# the catch-all fires for any unmatched member of the species, where the original
-# required "subsp" to be absent from organism_name. A B. longum annotated with an
-# unlisted subspecies therefore becomes "unspecified" here rather than silently
-# keeping the bare species name.
+# matching no rule keeps its `species` value as species_subsp. The catch-all
+# also takes members annotated with an unlisted subspecies, so those become
+# "unspecified" rather than silently keeping the bare species name.
 Bifidobacterium longum	subsp. infantis	Bifidobacterium longum subsp. infantis
 Bifidobacterium longum	subsp. longum	Bifidobacterium longum subsp. longum
 Bifidobacterium longum	subsp. suillum	Bifidobacterium longum subsp. suillum
