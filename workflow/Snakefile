@@ -884,59 +884,17 @@ rule simulation_params:
         """
 
 
-rule bowtie2_index:
-    """Build the Bowtie2 index once, for the reference, not for the run.
-
-    Lives in ref_db (see BT2_DIR), so every build against the same reference
-    reuses it.
-
-    NOTE on .bt2 vs .bt2l: bowtie2-build switches to the large-index format
-    above ~4 Gbp of reference. The 151-rep Bifidobacterium database is ~336 Mb,
-    comfortably below that, so the small format is correct here. A reference
-    past 4 Gbp would produce .bt2l files and Snakemake would report these
-    outputs as missing -- change BT2_EXT if that ever happens.
-    """
-    input:
-        reference = REFERENCE,
-    output:
-        # Shared reference data in ref_db, like the reference itself.
-        idx = protected(multiext(str(BT2_PREFIX), *BT2_EXT)),
-    params:
-        prefix = BT2_PREFIX,
-    threads: int(config.get("bowtie2_build_threads", 16))
-    benchmark:
-        str(BENCH / "bowtie2_index.tsv"),
-    log:
-        str(LOGS / "bowtie2_index.log"),
-    conda:
-        ENV_ZIPSTRAIN
-    shell:
-        r"""
-        mkdir -p $(dirname {log}) $(dirname {params.prefix})
-        bowtie2-build --threads {threads} \
-            {input.reference} {params.prefix} > {log} 2>&1
-        """
-
-
 rule bowtie2_map:
-    """Map ONE sample. Scattered by Snakemake, one Slurm job per sample.
+    """Map one sample to the reference; one Slurm job per sample.
 
-    This replaces `zipstrain map`, whose own loop was serial. The samples share
-    nothing but the read-only index, so the loop belongs to the scheduler
-    rather than to a Python for-statement. The pipeline below reproduces what
-    zipstrain's map_sample runs, with two parameters split apart that it
-    conflated:
+    bowtie2 (defaults: end-to-end, best alignment per read, so each read lands
+    on its single best reference) | samtools view | samtools sort | index.
+    samtools sort has its own thread count and an explicit -m, so the job's
+    memory ceiling is visible here.
 
-      * samtools sort gets its own thread count. zipstrain passed the same
-        number to `bowtie2 --threads` and `samtools sort -@`, so one sample
-        could demand ~2x its allocation. Sort is mostly blocked on bowtie2's
-        output, so it rarely needs as many.
-      * sort gets an explicit -m. Without it samtools uses 768M per thread and
-        the job's true memory ceiling is invisible in the rule.
-
-    -F 4 (drop unmapped) and coordinate sort are NOT tunable here: zipstrain
-    profile expects a sorted, indexed BAM of mapped reads, and changing either
-    would produce profiles that look fine and are wrong.
+    samtools_view_flags is configurable, but keep -F 4 (drop unmapped reads)
+    and the coordinate sort: zipstrain profile expects a sorted, indexed BAM of
+    mapped reads, and anything else gives profiles that look fine and are wrong.
     """
     input:
         r1    = FASTQ / "{sample}_1.fq.gz",
@@ -1018,11 +976,7 @@ rule mapping_params:
 
 
 rule samples_table:
-    """Gather the per-sample BAMs into the table `zipstrain profile` reads.
-
-    Same two columns `zipstrain map` wrote, so the profile stage cannot tell
-    the difference.
-    """
+    """Write the sample_name,bamfile table that `zipstrain profile` reads."""
     input:
         bams  = agg_bams,
         reads = FASTQ / "reads.csv",

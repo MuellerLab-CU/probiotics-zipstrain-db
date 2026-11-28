@@ -15,6 +15,7 @@ import shlex
 # Relative to this file (workflow/rules/), not to the Snakefile.
 ENV_REFDATA_SMK = "../envs/refdata.yaml"
 ENV_CHECKM2_SMK = "../envs/checkm2.yaml"
+ENV_ZIPSTRAIN_SMK = "../envs/zipstrain.yaml"
 
 GTDB_RELEASE_DIR = str(config.get("gtdb_release_dir", f"{GTDB_RELEASE}.0"))
 GTDB_BASE_URL = config.get("gtdb_base_url",
@@ -37,6 +38,7 @@ NCBI_INFO = NCBI_DIR / "download_info.tsv"
 REF_MANIFEST = REF_DIR / f"{REF_TAG}_gtdb_r{GTDB_RELEASE}.manifest"
 CHECKM2_INFO = REF_DB / "checkm2" / "checkm2_db_info.tsv"
 REF_LOGS = REF_DB / "logs"
+REF_BENCH = REF_DB / "benchmarks"
 
 localrules: gtdb_metadata, gtdb_reps, ncbi_genomes, reference, checkm2_db, \
             refdata_provenance
@@ -51,6 +53,8 @@ rule gtdb_metadata:
     conda:
         ENV_REFDATA_SMK
     retries: 3
+    benchmark:
+        str(REF_BENCH / f"gtdb_metadata_r{GTDB_RELEASE}.tsv"),
     log:
         str(REF_LOGS / f"gtdb_metadata_r{GTDB_RELEASE}.log"),
     shell:
@@ -84,6 +88,8 @@ rule gtdb_reps:
         scripts = SCRIPTS,
     conda:
         ENV_REFDATA_SMK
+    benchmark:
+        str(REF_BENCH / f"gtdb_reps_{REF_TAG}_r{GTDB_RELEASE}.tsv"),
     log:
         str(REF_LOGS / f"gtdb_reps_{REF_TAG}_r{GTDB_RELEASE}.log"),
     shell:
@@ -109,6 +115,8 @@ rule ncbi_genomes:
     conda:
         ENV_REFDATA_SMK
     retries: 3
+    benchmark:
+        str(REF_BENCH / f"ncbi_genomes_{REF_TAG}_r{GTDB_RELEASE}.tsv"),
     log:
         str(REF_LOGS / f"ncbi_genomes_{REF_TAG}_r{GTDB_RELEASE}.log"),
     shell:
@@ -152,6 +160,8 @@ rule reference:
         scripts = SCRIPTS,
     conda:
         ENV_REFDATA_SMK
+    benchmark:
+        str(REF_BENCH / f"reference_{REF_TAG}_r{GTDB_RELEASE}.tsv"),
     log:
         str(REF_LOGS / f"reference_{REF_TAG}_r{GTDB_RELEASE}.log"),
     shell:
@@ -175,6 +185,8 @@ rule checkm2_db:
     conda:
         ENV_CHECKM2_SMK
     retries: 2
+    benchmark:
+        str(REF_BENCH / "checkm2_db.tsv"),
     log:
         str(REF_LOGS / "checkm2_db.log"),
     shell:
@@ -211,6 +223,8 @@ rule refdata_provenance:
         scripts = SCRIPTS,
     conda:
         ENV_REFDATA_SMK
+    benchmark:
+        str(REF_BENCH / f"provenance_{REF_TAG}_r{GTDB_RELEASE}.tsv"),
     log:
         str(REF_LOGS / f"provenance_{REF_TAG}_r{GTDB_RELEASE}.log"),
     shell:
@@ -225,4 +239,32 @@ rule refdata_provenance:
             --fasta {input.fna} --stb {input.stb} --ref-manifest {input.manifest} \
             --download-info {input.download} --checkm2-info {input.checkm2} \
             --out {output} > {log} 2>&1
+        """
+
+
+rule bowtie2_index:
+    """Build the bowtie2 index of the reference, once, for every build using it.
+
+    bowtie2-build switches to the large-index format (.bt2l) above ~4 Gbp of
+    reference; that would show up here as missing outputs. A genus-level
+    reference is far below it.
+    """
+    input:
+        reference = REFERENCE,
+    output:
+        idx = protected(multiext(str(BT2_PREFIX), *BT2_EXT)),
+    params:
+        prefix = BT2_PREFIX,
+    threads: int(config.get("bowtie2_build_threads", 16))
+    benchmark:
+        str(REF_BENCH / f"bowtie2_index_{REF_TAG}_r{GTDB_RELEASE}.tsv"),
+    log:
+        str(REF_LOGS / f"bowtie2_index_{REF_TAG}_r{GTDB_RELEASE}.log"),
+    conda:
+        ENV_ZIPSTRAIN_SMK
+    shell:
+        r"""
+        mkdir -p $(dirname {log}) $(dirname {params.prefix})
+        bowtie2-build --threads {threads} \
+            {input.reference} {params.prefix} > {log} 2>&1
         """
