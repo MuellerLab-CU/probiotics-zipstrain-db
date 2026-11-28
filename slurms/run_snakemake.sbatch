@@ -181,16 +181,17 @@ echo "extra args : ${EXTRA[*]:-<none>}"
 # it is live, so tailing it shows output as it is written rather than only
 # after the job ends.
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
-    RUN_BASE=$(python3 - "$CONFIGFILE" <<'PYEOF'
+    # Empty unless panel_db_dir and the build name are both set; if not,
+    # Snakemake stops below with the list of missing settings.
+    RUN_BASE=$(python3 - "$CONFIGFILE" "$NAME" <<'PYEOF'
 import sys, yaml, pathlib
-c = yaml.safe_load(open(sys.argv[1]))
-print(pathlib.Path(c.get("panel_db_dir", "panel_db")) / c.get("panel_name", ""))
+c = yaml.safe_load(open(sys.argv[1])) or {}
+base, name = c.get("panel_db_dir"), sys.argv[2] or c.get("panel_name")
+ok = lambda v: isinstance(v, str) and v.strip() and v.strip() != "CHANGE_ME"
+print(pathlib.Path(base) / name if ok(base) and ok(name) else "")
 PYEOF
 )
-    # --name overrides the config's name, so redirect to the same folder
-    # snakemake will actually write to.
-    [[ -n "$NAME" ]] && RUN_BASE="$(dirname "$RUN_BASE")/$NAME"
-    if mkdir -p "$RUN_BASE/logs" 2>/dev/null; then
+    if [[ -n "$RUN_BASE" ]] && mkdir -p "$RUN_BASE/logs" 2>/dev/null; then
         for ext in out err; do
             ln -sfn "$ROOT/logs/snakemake_${SLURM_JOB_ID}.${ext}" \
                     "$RUN_BASE/logs/orchestrator_${SLURM_JOB_ID}.${ext}"

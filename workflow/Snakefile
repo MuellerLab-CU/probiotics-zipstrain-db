@@ -109,12 +109,25 @@ if _problems:
     raise WorkflowError(f"{TAXON_CONFIG}:\n  " + "\n  ".join(_problems))
 config.update(_taxon)
 
+# ---- required inputs -----------------------------------------------------
+# Where the genomes are and where the build goes are always the user's choice:
+# no defaults, and a template value left as CHANGE_ME is an error rather than a
+# directory of that name.
+_required = ["probiotics_dir", "panel_db_dir", "panel_name",
+             "candidate_metadata" if config.get("run_checkm2", True) else "genome_list"]
+_missing = [k for k in _required if not str(config.get(k) or "").strip()]
+_unfilled = sorted(k for k, v in config.items() if isinstance(v, str) and v.strip() == "CHANGE_ME")
+if _missing or _unfilled:
+    raise WorkflowError(
+        "the run config needs these set:\n"
+        + "".join(f"  {k}: missing\n" for k in _missing)
+        + "".join(f"  {k}: still CHANGE_ME\n" for k in _unfilled))
+
 GENOME_DIR = Path(config["probiotics_dir"])
 
 # ---- reference data (rules/refdata.smk) ----------------------------------
 # ref_db sits beside the builds under panel_db_dir and is shared by all of them.
-# Absolute if set in the config; otherwise panel_db/ in the working directory.
-PANEL_DB_DIR = Path(config.get("panel_db_dir", "panel_db"))
+PANEL_DB_DIR = Path(config["panel_db_dir"])
 REF_DB       = PANEL_DB_DIR / "ref_db"
 GTDB_RELEASE = str(config["gtdb_release"])
 REF_TAG      = str(config["reference_tag"])
