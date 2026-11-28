@@ -52,6 +52,7 @@ import sys
 from pathlib import Path
 
 import yaml
+from snakemake.settings.types import DeploymentMethod
 
 
 # bash, explicitly: under bash Snakemake prefixes every shell rule with
@@ -62,6 +63,13 @@ shell.executable("/bin/bash")
 
 
 # ---------------------------------------------------------------- config --
+# Every rule runs in a conda env. A run without conda deployment sees each job
+# that ran in one as changed and reruns it: silently for most, a 12 h CheckM2 job
+# included; protected ref_db outputs stop it with ProtectedOutputException.
+if DeploymentMethod.CONDA not in workflow.deployment_settings.deployment_method:
+    raise WorkflowError("run with --sdm conda, or --profile workflow/slurm, which sets it. "
+                        "Without it every conda job looks changed and would be rerun.")
+
 MODE = config.get("mode", "build")
 if MODE not in ("test", "build"):
     raise WorkflowError(

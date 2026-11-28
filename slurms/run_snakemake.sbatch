@@ -236,17 +236,18 @@ SM=(snakemake -s "$SNAKEFILE" --configfile "$CONFIGFILE")
 # unlocking a workflow that is genuinely still running corrupts it.
 if [[ "$UNLOCK" == "1" ]]; then
     echo "--- unlocking ---"
-    "${SM[@]}" --unlock
+    "${SM[@]}" --sdm conda --unlock
     echo "Unlocked. Re-submit without --unlock."
     exit 0
 fi
 
 # ---- dry run -------------------------------------------------------------
 # No executor here on purpose: a dry run should not need Slurm and should
-# work on a login node.
+# work on a login node. --sdm conda as in the profile: without it every job
+# that ran in a conda env looks changed and is planned for a rerun.
 if [[ "$DRY" == "1" ]]; then
     echo "--- dry run (nothing will be submitted) ---"
-    "${SM[@]}" --cores 1 -n -p "${EXTRA[@]+"${EXTRA[@]}"}"
+    "${SM[@]}" --cores 1 -n -p --sdm conda "${EXTRA[@]+"${EXTRA[@]}"}"
     exit 0
 fi
 
