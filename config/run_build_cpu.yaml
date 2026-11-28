@@ -1,4 +1,4 @@
-# BUILD mode, CPU-only, NO DEREPLICATION.
+# Build config (CPU only).
 #
 # Template: copy to run_build_cpu.local.yaml (gitignored), fill in CHANGE_ME, then
 #   sbatch --chdir="$PWD" slurms/run_snakemake.sbatch \
@@ -31,7 +31,6 @@
 #
 # 2. ship_profiles decides what lands in the database's profiles/ directory.
 
-mode: build
 panel_name: "CHANGE_ME"      # -> <panel_db_dir>/<panel_name>/; new for every build
 
 root: "."

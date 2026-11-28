@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=test_depth_sweep
+#SBATCH --job-name=probiotics_db
 #SBATCH --partition=acpu             # sinfo -s  to confirm
 #SBATCH --qos=cpu-normal
 #SBATCH --nodes=1
@@ -17,24 +17,23 @@
 # as separate Slurm jobs and waits. So it needs almost nothing itself (2
 # cores, 4 GB) but a long --time: it must outlive every job it spawns.
 #
-#   sbatch slurms/run_snakemake.sbatch --configfile config/run_test.yaml
+#   sbatch --chdir="$PWD" slurms/run_snakemake.sbatch \
+#          --configfile config/run_build_cpu.local.yaml [-- target ...]
 #
-#   # same config, different output folder -- no config edit
-#   sbatch -J seeds6 slurms/run_snakemake.sbatch \
-#       --configfile config/run_test.yaml --name uniqueness_6seeds \
-#       --config seeds=1,2,3,4,5,6
+#   # same config, a different build directory -- no config edit
+#   sbatch --chdir="$PWD" slurms/run_snakemake.sbatch \
+#          --configfile config/run_build_cpu.local.yaml --name my_other_build
 #
-# Any `--config key=value` is forwarded, so depths, seeds, compare_method and
-# the rest are all overridable per run without touching the config file. Use
-# sbatch's own -J to name the Slurm job, since #SBATCH --job-name is fixed
-# before this script runs.
+# Any `--config key=value` after `--` is forwarded to snakemake. Use sbatch's
+# own -J to name the Slurm job, since #SBATCH --job-name is fixed before this
+# script runs.
 #
 #   # check the plan without submitting anything (runs in seconds, do this first)
-#   bash slurms/run_snakemake.sbatch --configfile config/run_test.yaml --dry-run
+#   bash slurms/run_snakemake.sbatch --configfile config/run_build_cpu.local.yaml --dry-run
 #
 # TWO ENVIRONMENTS, on purpose:
 #   * this job runs in a snakemake env (--snakemake-env, default "snakemake")
-#   * each rule activates zipstrain_bifido itself, from the Snakefile
+#   * each rule gets its own conda env, built by Snakemake from workflow/envs/
 # They are separate and should stay that way -- the orchestrator needs
 # snakemake and nothing else, the work needs zipstrain and not snakemake.
 #
@@ -62,18 +61,11 @@ usage() {
 cat <<'EOF'
 Usage: run_snakemake.sbatch --configfile FILE [options] [-- extra snakemake args]
 
-  --configfile FILE      workflow config (config/run_test.yaml, run_build.yaml)
+  --configfile FILE      workflow config (e.g. config/run_build_cpu.local.yaml)
                                                                     [required]
-  --name NAME            override the output name for THIS run, without
-                         editing the config. Sets run_name in test mode and
-                         panel_name in build mode, so the right key is used
-                         either way, and everything lands in <runs_dir>/NAME.
-                         It does NOT set the Slurm job name -- #SBATCH
-                         --job-name is fixed before this script runs. Use
-                         sbatch's own -J for that:
-                           sbatch -J uniq3 slurms/run_snakemake.sbatch \
-                               --configfile config/run_test.yaml \
-                               --name uniqueness_3depth
+  --name NAME            build into <panel_db_dir>/NAME instead of the
+                         config's panel_name, without editing the config.
+                         It does NOT set the Slurm job name; use sbatch -J.
   --snakefile FILE       (default: workflow/Snakefile)
   --profile DIR          Slurm profile   (default: workflow/slurm)
   --snakemake-env NAME   conda env holding snakemake  (default: snakemake)
@@ -162,29 +154,19 @@ if [[ "$DRY" != "1" && "$UNLOCK" != "1" ]]; then
     fi
 fi
 
-MODE=$(python3 -c "import yaml,sys; print(yaml.safe_load(open(sys.argv[1])).get('mode','?'))" "$CONFIGFILE")
-
-# --name overrides whichever key this mode uses, so one config serves many
-# runs. Snakemake's --config takes precedence over the configfile.
+# --name overrides panel_name, so one config serves several builds.
+# Snakemake's --config takes precedence over the configfile.
 CONFIG_OVERRIDE=()
-if [[ -n "$NAME" ]]; then
-    case "$MODE" in
-        test)  CONFIG_OVERRIDE=(--config "run_name=$NAME") ;;
-        build) CONFIG_OVERRIDE=(--config "panel_name=$NAME") ;;
-        *) echo "ERROR: --name given but mode is '$MODE' (expected test or build)" >&2
-           exit 2 ;;
-    esac
-fi
+[[ -n "$NAME" ]] && CONFIG_OVERRIDE=(--config "panel_name=$NAME")
 EFFECTIVE_NAME="${NAME:-$(python3 -c "
 import yaml,sys
-c = yaml.safe_load(open(sys.argv[1]))
-print(c.get('run_name') or c.get('panel_name') or '<unset>')" "$CONFIGFILE")}"
+print(yaml.safe_load(open(sys.argv[1])).get('panel_name') or '<unset>')" "$CONFIGFILE")}"
 
 echo "job        : ${SLURM_JOB_ID:-interactive} on $(hostname)"
 echo "started    : $(date)"
 echo "root       : $ROOT"
 echo "snakefile  : $SNAKEFILE"
-echo "config     : $CONFIGFILE   (mode: $MODE)"
+echo "config     : $CONFIGFILE"
 echo "name       : $EFFECTIVE_NAME$( [[ -n "$NAME" ]] && echo '   (from --name)' || echo '   (from config)' )"
 echo "profile    : $PROFILE"
 echo "snakemake  : $SM_VER  (env: ${CONDA_DEFAULT_ENV:-?})"
@@ -192,7 +174,7 @@ echo "extra args : ${EXTRA[*]:-<none>}"
 
 # ---- put this job's log where the run's other logs are ------------------
 # #SBATCH --output is parsed by sbatch BEFORE this script runs, so it cannot
-# know run_name from the config -- the orchestrator log necessarily lands in
+# know panel_name from the config -- the orchestrator log necessarily lands in
 # <repo>/logs/ while every per-rule log goes to <run>/logs/. Symlink it into
 # the run so everything about a run is in one place. A symlink, not a copy:
 # it works across filesystems (repo and /scratch are different mounts) and
@@ -202,12 +184,7 @@ if [[ -n "${SLURM_JOB_ID:-}" ]]; then
     RUN_BASE=$(python3 - "$CONFIGFILE" <<'PYEOF'
 import sys, yaml, pathlib
 c = yaml.safe_load(open(sys.argv[1]))
-mode = c.get("mode", "test")
-if mode == "build":
-    base = pathlib.Path(c.get("panel_db_dir", "panel_db")) / c.get("panel_name", "")
-else:
-    base = pathlib.Path(c.get("runs_dir", "runs")) / c.get("run_name", "")
-print(base)
+print(pathlib.Path(c.get("panel_db_dir", "panel_db")) / c.get("panel_name", ""))
 PYEOF
 )
     # --name overrides the config's name, so redirect to the same folder

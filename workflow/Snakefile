@@ -1,38 +1,28 @@
-# Probiotic strain fingerprinting -- QC, simulate, map, profile, compare,
-# dereplicate, and build the shippable per-species comparison database.
+# Build a zipstrain database of probiotic genomes for strain typing.
 #
-# Taxon-agnostic: nothing below names Bifidobacterium. Point it at a different
-# stage-01 reference, a different candidate table and a different subspecies
-# rules file and it runs the same way.
+# Taxon-agnostic: everything specific to a taxon is in config/taxa/<taxon>.yaml.
 #
-# TWO MODES, set by `mode:` in the config.
-#
-#   test   Characterise the method. Several depths x several seeds over a
-#          small selected set. Produces stability and uniqueness curves.
-#          Everything lands in runs/<run_name>/ and is disposable.
-#
-#   build  Produce the panel database. ONE depth, ONE seed, over the whole
-#          candidate set, and then everything downstream of it. Lands in
-#          panel_db/<panel_name>/ rather than in a run folder -- a database
-#          buried inside runs/2026-10-21_test/ is one someone will delete.
-#
-# BUILD-MODE STAGES, in order:
-#   1. checkm2            quality-score every candidate genome
-#      qc_preprocess      (CHECKPOINT) tier them, annotate, drop the rejects
-#   2. simulate -> bowtie2_map -> profile_one -> profile_db -> compare
-#   3. genome_stats_long  gather the per-sample mapping statistics
-#      presence_exclusions apply the double-mapping rule and the no-hit rule
-#      compare_filtered   restrict compare to presence-backed comparisons
-#   4. dereplicate        cluster, pick representatives, record synonyms
-#   5. species_groups     (CHECKPOINT) assign reps to GTDB reference groups
-#      species_store      per-group scoped matrix store, built once
-#      database           assemble the shippable artifact
+# STAGES, in order:
+#   reference data     GTDB representatives for the taxon from NCBI, one FASTA +
+#                      STB, bowtie2 index, CheckM2 DB  (rules/refdata.smk; shared
+#                      by every build under panel_db_dir/ref_db)
+#   check_inputs       the genome folder and metadata table match exactly
+#   checkm2            quality-score every candidate genome
+#   qc_preprocess      (CHECKPOINT) tier them; the included set is fixed here
+#   simulate           near-error-free reads per genome, one depth, one seed
+#   bowtie2_map        competitive mapping to the GTDB reference
+#   profile_one        zipstrain profile per genome
+#   genome_stats_long  per-sample mapping statistics
+#   presence_exclusions  the double-mapping and no-hit rules
+#   species_groups     (CHECKPOINT) group genomes by the GTDB reference they hit
+#   species_store      per-group matrix store and member-vs-member matrix
+#   database           assemble the shippable database
 #
 # WHY TWO CHECKPOINTS.  Snakemake builds its DAG from path strings before any
 # job runs, so a rule scattered over a list that a JOB produces cannot be
 # expanded up front. Two lists here are produced rather than configured: the
 # included-genome set comes out of CheckM2, and the group set comes out of
-# dereplication. Each is therefore a `checkpoint`, and the rules that aggregate
+# the presence rules. Each is therefore a `checkpoint`, and the rules that aggregate
 # over them resolve their inputs through `checkpoints.<name>.get()`.
 #
 # Practical consequence worth expecting: `snakemake -n` before CheckM2 has run
@@ -69,23 +59,6 @@ shell.executable("/bin/bash")
 if DeploymentMethod.CONDA not in workflow.deployment_settings.deployment_method:
     raise WorkflowError("run with --sdm conda, or --profile workflow/slurm, which sets it. "
                         "Without it every conda job looks changed and would be rerun.")
-
-MODE = config.get("mode", "build")
-if MODE not in ("test", "build"):
-    raise WorkflowError(
-        f"mode must be 'build', got {MODE!r}. "
-        f"('query' is not implemented yet.)")
-if MODE == "test":
-    # Checked HERE, before any other config key is read, so a test config
-    # fails with this message rather than a KeyError about some build-only
-    # key it was never expected to have.
-    raise WorkflowError(
-        "mode: test is not supported by this pipeline.\n"
-        "  The stability/saturation curves were computed from "
-        "compare/all_comparisons.parquet,\n"
-        "  and the global all-vs-all was removed along with dereplication.\n"
-        "  Use the previous pipeline for depth sweeps; this one builds panels "
-        "only.")
 
 ROOT       = Path(config.get("root", ".")).resolve()
 SCRIPTS    = ROOT / "scripts"
@@ -194,7 +167,7 @@ COMPARE_SCRATCH_MIN_GB = int(config.get("compare_scratch_min_gb", 16))
 # and the included/excluded split. Set run_checkm2: false to skip both and
 # supply `genome_list` directly -- which is how an already-scored panel is
 # rebuilt without paying the 12 h CheckM2 job again.
-RUN_QC       = bool(config.get("run_checkm2", True)) and MODE == "build"
+RUN_QC       = bool(config.get("run_checkm2", True))
 CANDIDATES   = Path(config["candidate_metadata"]) if config.get("candidate_metadata") else None
 CHECKM2_EXT  = config.get("checkm2_extension", ".fna")
 CHECKM2_FORCE = bool(config.get("checkm2_force", True))
@@ -293,24 +266,15 @@ for label, kernel, calc in (("species_matrix_kernel", SPECIES_KERNEL,
             f"order-invariant, so max_consecutive_length cannot be recovered "
             f"from it. IBS and gene ANI need the anchor kernel.")
 
-if False:           # mode: test is refused at the top of this file
-    NAME    = config["run_name"]
-    BASE    = Path(config.get("runs_dir", ROOT / "runs")) / NAME
-    DEPTHS  = as_csv(config.get("depths"), "15,50")
-    SEEDS   = as_csv(config.get("seeds"), "1,2,3")
-    ERRFREE = bool(config.get("error_free", False))
-    DO_DB      = False
-else:
-    NAME    = config["panel_name"]
-    BASE    = PANEL_DB_DIR / NAME
-    # One depth, one seed. A panel entry is a catalogue record, not a sample --
-    # there is nothing to replicate and no depth to sweep.
-    DEPTHS  = as_csv(config.get("build_depth"), "50")
-    SEEDS   = as_csv(config.get("build_seed"), "1")
-    # Error-free by default: you know the genome's sequence exactly, so there is
-    # no reason to put sequencer noise into its catalogue entry.
-    ERRFREE = bool(config.get("error_free", True))
-    DO_DB      = bool(config.get("build_database", False))
+NAME    = config["panel_name"]
+BASE    = PANEL_DB_DIR / NAME
+# One depth, one seed: a database entry is a catalogue record, not a sample.
+DEPTHS  = as_csv(config.get("build_depth"), "50")
+SEEDS   = as_csv(config.get("build_seed"), "1")
+# Error-free by default: the genome's sequence is known exactly, so there is
+# no reason to put sequencer noise into its catalogue entry.
+ERRFREE = bool(config.get("error_free", True))
+DO_DB   = bool(config.get("build_database", False))
 
 # Read simulation. These shape every alignment and profile, so they are config
 # (and go into the database manifest) rather than script defaults.
@@ -340,10 +304,9 @@ for _dead in ("build_compare", "build_dereplicate", "compare_method",
             f"species_calculate and\n"
             f"   species_matrix_backend.)")
 
-if "," in DEPTHS and MODE == "build":
+if "," in DEPTHS or "," in SEEDS:
     raise WorkflowError(
-        f"build mode takes a single depth, got {DEPTHS!r}. "
-        f"Use mode: test to sweep depths.")
+        f"build_depth and build_seed take one value each, got {DEPTHS!r} / {SEEDS!r}.")
 
 QC       = BASE / "qc"
 FASTQ    = BASE / "fastq"
@@ -422,10 +385,9 @@ def read_accessions(path) -> list:
     if not p.exists():
         raise WorkflowError(
             f"genome list not found: {p}\n"
-            f"  build mode with run_checkm2: true -- this is produced by the "
-            f"qc_preprocess checkpoint and should not be read before it runs\n"
-            f"  build mode with run_checkm2: false -- supply genome_list\n"
-            f"  test mode -- scripts/select_profile_set.py writes one")
+            f"  run_checkm2: true  -- this is produced by the qc_preprocess "
+            f"checkpoint and should not be read before it runs\n"
+            f"  run_checkm2: false -- supply genome_list")
     with open(key, newline="") as fh:
         head = fh.readline()
         fh.seek(0)
@@ -546,26 +508,20 @@ VIEW_FLAGS    = config.get("samtools_view_flags", "-F 4")
 
 
 def final_outputs():
-    if MODE == "build":
-        out = [PROFILES / "profiles.csv", BASE / "manifest.tsv", REF_PROVENANCE,
-               FASTQ / "simulation_params.tsv", MAPPED / "mapping_params.tsv"]
-        if RUN_QC:
-            out.append(INCLUDED_META)
-        # The presence rules are the end of the analysis chain now that
-        # dereplication is gone. double_mapping_report.tsv is named explicitly
-        # because it is EVIDENCE about the panel -- which genomes were dropped
-        # as unresolvable and which double mappings were kept as signatures --
-        # and should never be skipped as "not required by anything".
-        out += [ANALYSIS / "presence_exclusions.tsv",
-                ANALYSIS / "double_mapping_report.tsv"]
-        if DO_DB:
-            out.append(DB / "manifest.tsv")
-        return out
-    return [RESULTS / "stability_pairs.tsv",
-            RESULTS / "stability_coverage_vector.tsv",
-            RESULTS / "stability_metric_vector.tsv",
-            RESULTS / "stability_breadth_ceiling.tsv",
-            RESULTS / "stability_breadth_by_depth.tsv"]
+    out = [PROFILES / "profiles.csv", BASE / "manifest.tsv", REF_PROVENANCE,
+           FASTQ / "simulation_params.tsv", MAPPED / "mapping_params.tsv"]
+    if RUN_QC:
+        out.append(INCLUDED_META)
+    # The presence rules are the end of the analysis chain now that
+    # dereplication is gone. double_mapping_report.tsv is named explicitly
+    # because it is EVIDENCE about the panel -- which genomes were dropped
+    # as unresolvable and which double mappings were kept as signatures --
+    # and should never be skipped as "not required by anything".
+    out += [ANALYSIS / "presence_exclusions.tsv",
+            ANALYSIS / "double_mapping_report.tsv"]
+    if DO_DB:
+        out.append(DB / "manifest.tsv")
+    return out
 
 
 # {sample} and {acc_s} are accessions and must never span a directory.
@@ -1194,7 +1150,6 @@ rule manifest:
             ("panel_name",       NAME),
             ("built_utc",        datetime.datetime.now(
                                      datetime.timezone.utc).isoformat(timespec="seconds")),
-            ("mode",             MODE),
             ("n_genomes",        len(accs)),
             ("n_profiles",       n),
             ("genome_list",      str(input.genomes)),

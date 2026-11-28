@@ -2,8 +2,7 @@
 """Simulate paired-end Illumina reads for genomes with ART (art_illumina).
 
 The pipeline runs this once per genome (--genome), at one depth and one seed,
-with --error-free. It also takes a table of accessions plus a genome folder
-(--pilot/--genome-dir) and a ladder of depths and seeds, for depth experiments.
+with --error-free. Several depths and seeds are accepted as comma lists.
 
 One ART run per (genome, seed) at the highest depth; every lower depth is a
 nested subsample of it (1x is a subset of 2x, and so on), so depth is the only
@@ -33,8 +32,6 @@ from array import array
 from pathlib import Path
 from random import Random
  
-DEFAULT_DEPTHS = "1,2,5,7,10,15,20,50,100"
-DEFAULT_SEEDS = "1,2,3"
  
  
 def derived_seed(*parts: object) -> int:
@@ -80,20 +77,6 @@ def count_contigs(path: Path) -> int:
             if line.startswith(">"):
                 n += 1
     return n
- 
- 
-def find_genome(genome_dir: Path, acc: str) -> Path | None:
-    """Locate the panel FASTA for an accession, tolerating naming variants."""
-    for pat in (f"{acc}*.fna", f"{acc}*.fa", f"{acc}*.fasta",
-                f"{acc}*.fna.gz", f"{sanitize(acc)}*.fna"):
-        hits = sorted(genome_dir.glob(pat))
-        if hits:
-            return hits[0]
-    # last resort: the accession appearing anywhere in the name
-    hits = sorted(p for p in genome_dir.rglob("*")
-                  if p.is_file() and acc in p.name
-                  and p.suffix in {".fna", ".fa", ".fasta", ".gz"})
-    return hits[0] if hits else None
  
  
 def compressor() -> list[str]:
@@ -195,24 +178,17 @@ def write_ladder(r1: Path, r2: Path, depths: list[float], max_depth: float,
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--genome", type=Path,
-                    help="a single genome FASTA to simulate from. Use this "
-                         "instead of --pilot/--genome-dir for a standalone "
-                         "test; the accession is taken from the filename.")
-    ap.add_argument("--pilot", type=Path,
-                    help="pilot table (with --genome-dir) for a batch run")
-    ap.add_argument("--genome-dir", type=Path,
-                    help="directory holding the panel genome FASTAs")
+    ap.add_argument("--genome", type=Path, required=True,
+                    help="genome FASTA to simulate from; the accession is "
+                         "taken from the filename")
     ap.add_argument("--outdir", required=True, type=Path)
     ap.add_argument("--reads-csv", type=Path,
                     help="output table of sample_name,reads1,reads2 "
                          "(default: <outdir>/reads.csv)")
-    ap.add_argument("--depths", default=DEFAULT_DEPTHS,
-                    help=f"comma-separated ladder (default: {DEFAULT_DEPTHS})")
-    ap.add_argument("--seeds", default=DEFAULT_SEEDS,
-                    help=f"comma-separated replicate seeds (default: {DEFAULT_SEEDS})")
-    ap.add_argument("--only", action="append", default=None,
-                    help="restrict to this accession (repeatable; for job arrays)")
+    ap.add_argument("--depths", required=True,
+                    help="fold coverage; a comma list gives nested subsamples")
+    ap.add_argument("--seeds", required=True,
+                    help="replicate seed(s), comma-separated")
     ap.add_argument("--art", default="art_illumina")
     ap.add_argument("--seqsys", default="HS25")
     ap.add_argument("--read-len", type=int, default=150)
@@ -235,43 +211,12 @@ def main() -> None:
         sys.exit("ERROR: --depths and --seeds must each name at least one value")
     max_depth = max(depths)
  
-    # Either one explicit FASTA, or a pilot table plus the directory its
-    # accessions live in. Not both.
-    if args.genome and (args.pilot or args.genome_dir):
-        sys.exit("ERROR: --genome is for a single FASTA; do not combine it "
-                 "with --pilot/--genome-dir")
-    if not args.genome and not (args.pilot and args.genome_dir):
-        sys.exit("ERROR: give either --genome FASTA, or --pilot TSV with "
-                 "--genome-dir DIR")
- 
-    # work list of (accession, fasta path, label fields for the log)
-    work: list[tuple[str, Path, dict]] = []
-    skipped_missing: list[str] = []
-    if args.genome:
-        if not args.genome.is_file():
-            sys.exit(f"ERROR: no such file: {args.genome}")
-        acc = accession_from_filename(args.genome)
-        work = [(acc, args.genome, {"species_subsp": "", "tier": "",
-                                    "n_contigs": count_contigs(args.genome)})]
-        print(f"genome  : {args.genome}")
-        print(f"accession derived from filename: {acc}")
-    else:
-        with open(args.pilot, newline="") as fh:
-            pilot = list(csv.DictReader(fh, delimiter="\t"))
-        if args.only:
-            keep = set(args.only)
-            pilot = [r for r in pilot if r["assembly_accession"] in keep]
-            if not pilot:
-                sys.exit(f"ERROR: none of {sorted(keep)} are in {args.pilot}")
-        for prow in pilot:
-            a = prow["assembly_accession"]
-            g = find_genome(args.genome_dir, a)
-            if g is None:
-                print(f"  WARNING: no FASTA for {a} under {args.genome_dir} "
-                      f"-- skipped")
-                skipped_missing.append(a)
-                continue
-            work.append((a, g, prow))
+    if not args.genome.is_file():
+        sys.exit(f"ERROR: no such file: {args.genome}")
+    acc = accession_from_filename(args.genome)
+    work = [(acc, args.genome, {"n_contigs": count_contigs(args.genome)})]
+    print(f"genome  : {args.genome}")
+    print(f"accession derived from filename: {acc}")
  
     args.outdir.mkdir(parents=True, exist_ok=True)
     tmp_dir = args.outdir / ".art_tmp"
@@ -289,8 +234,7 @@ def main() -> None:
     # Always simulates: whether a genome needs (re)doing is the workflow's
     # decision, so there is no resume marker here to disagree with it.
     for acc, genome, prow in work:
-        print(f"  {acc}  {prow.get('species_subsp','')}  "
-              f"({prow.get('tier','')}, {prow.get('n_contigs','?')} contigs)")
+        print(f"  {acc}  ({prow.get('n_contigs','?')} contigs)")
         for seed in seeds:
             prefix = tmp_dir / f"{sanitize(acc)}_s{seed}_"
             r1, r2 = Path(f"{prefix}1.fq"), Path(f"{prefix}2.fq")
@@ -316,12 +260,6 @@ def main() -> None:
         w.writerows(sorted(rows, key=lambda r: r["sample_name"]))
  
     print(f"\n{len(rows)} samples -> {reads_csv}")
-    if skipped_missing:
-        print(f"\nWARNING: {len(skipped_missing)} pilot genome(s) had no FASTA "
-              f"and are absent from the reads table:")
-        for a in skipped_missing:
-            print(f"  {a}")
-        sys.exit(3)
  
  
 if __name__ == "__main__":
