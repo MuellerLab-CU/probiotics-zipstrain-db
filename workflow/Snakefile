@@ -81,30 +81,11 @@ SCRIPTS    = ROOT / "scripts"
 GENOME_DIR = Path(config["probiotics_dir"])
 REFERENCE  = Path(config["reference_fasta"])
 STB        = Path(config["reference_stb"])
-CONDA_ENV  = config.get("conda_env", "zipstrain_bifido")
-
-# `compare` may run in a DIFFERENT environment from everything else.
-#
-# The CUDA build of torch is the only thing in this pipeline that can use a
-# GPU, and it is used by the matrix compare rules. ART, bowtie2, samtools and
-# `zipstrain profile` are CPU-only. Keeping the CUDA stack in its own
-# environment means a torch solve can never break simulation, mapping or
-# profiling -- which is not hypothetical: bioconda's zipstrain declares pytorch
-# as a dependency, so touching torch in the main environment removes a package
-# zipstrain needs.
-#
-# Both environments MUST pin the same zipstrain version: profiles written by
-# one are read by the other, and a version skew trips the profiling contract
-# check in `compare` rather than failing cleanly.
-COMPARE_ENV = config.get("compare_conda_env", CONDA_ENV)
-# CheckM2 is its own environment: it pulls DIAMOND and a pinned lightgbm, and
-# has no reason to share a solve with either of the above.
-CHECKM2_ENV = config.get("checkm2_conda_env", "checkm2")
-
-# Some sites need a module loaded before conda is on PATH at all (Alpine's
-# `ml miniforge`). Left unset nothing is emitted, so existing setups are
-# unaffected; set it and every rule's prelude loads it first.
-CONDA_MODULE = config.get("conda_module", "")
+# Per-rule environments; Snakemake builds them from these files
+# (software-deployment-method: conda in the profile).
+ENV_ZIPSTRAIN = "envs/zipstrain.yaml"
+ENV_SIMULATE  = "envs/simulate.yaml"
+ENV_CHECKM2   = "envs/checkm2.yaml"
 
 
 def as_csv(v, default):
@@ -244,98 +225,6 @@ for label, kernel, calc in (("species_matrix_kernel", SPECIES_KERNEL,
             f"order-invariant, so max_consecutive_length cannot be recovered "
             f"from it. IBS and gene ANI need the anchor kernel.")
 
-# `--compare-kernel` is a 1.3.0 option and is emitted for EVERY matrix run,
-# including the anchor kernel -- so the gate is the method, not the kernel.
-# Against 1.2.2 the compare job dies on "no such option", after every upstream
-# job has already run.
-if MODE == "build":
-    import subprocess
-    try:
-        probe = subprocess.run(
-            ["conda", "run", "-n", COMPARE_ENV, "python", "-c",
-             "import zipstrain; print(zipstrain.__version__)"],
-            capture_output=True, text=True)
-    except FileNotFoundError:
-        # No conda on PATH at parse time. That is normal on a login shell that
-        # has not loaded a module yet, and it must not make the workflow
-        # unparseable -- `snakemake -n` is how you check the DAG before you
-        # have an environment at all.
-        probe = None
-        sys.stderr.write(
-            "WARNING: `conda` is not on PATH, so zipstrain's version could not "
-            "be checked. The per-group stores need >= 1.3.0 for "
-            "--compare-kernel and --scope.\n")
-    if probe is not None and probe.returncode != 0:
-        sys.stderr.write(
-            f"WARNING: could not read zipstrain's version in {COMPARE_ENV!r} "
-            f"({probe.stderr.strip()[:120]}); matrix compare needs >= 1.3.0.\n")
-    elif probe is not None:
-        got = probe.stdout.strip()
-        # Tuple-of-ints rather than packaging.version: `packaging` is not
-        # guaranteed in whichever env launched snakemake.
-        def _ver(s):
-            return tuple(int(p) for p in s.split(".")[:3] if p.isdigit())
-        parsed = _ver(got)
-        if not parsed:
-            # UNPARSEABLE IS NOT THE SAME AS TOO OLD. An empty tuple compares
-            # less than (1,3,0), so treating this as a version check would raise
-            # a hard error claiming the version is too old while printing an
-            # empty version -- which is what happens whenever `conda run` exits
-            # 0 but writes nothing useful to stdout (a warning line, a shim, an
-            # env whose zipstrain has no __version__). Warn and continue; the
-            # compare job itself will fail clearly on a genuinely old zipstrain.
-            sys.stderr.write(
-                f"WARNING: could not parse a zipstrain version from "
-                f"{got!r} in {COMPARE_ENV!r}. Matrix compare needs >= 1.3.0 "
-                f"for --compare-kernel and --scope; proceeding unverified.\n")
-        elif parsed < (1, 3, 0):
-            raise WorkflowError(
-                f"matrix compare emits --compare-kernel and --scope, which need "
-                f"zipstrain >= 1.3.0, but {COMPARE_ENV!r} has {got}.\n"
-                f"  conda activate {COMPARE_ENV} && \\\n"
-                f"      pip install --no-deps --upgrade zipstrain==1.3.0")
-
-# A CUDA backend needs an environment that actually HAS a CUDA torch, and
-# nothing infers that from the backend name: COMPARE_ENV comes only from
-# `compare_conda_env`. Left unset, compare runs in the main environment, whose
-# torch is the CPU build bioconda's zipstrain pulls in, and the run dies with
-# "Torch CUDA backend requested but CUDA is not available" -- hours in, at the
-# one step everything else feeds.
-#
-# The test is on the KEY, not on the value, so a single environment that does
-# contain a CUDA torch stays supported: name it explicitly and this passes.
-#
-# THIS PIPELINE IS CPU-ONLY. Every GPU path went with the global all-vs-all:
-# that rule was the one that needed an accelerator (~327k pairs). The per-group
-# stores are small enough for numpy on a CPU node. A CUDA backend is still
-# accepted so a future run can opt back in, but then it must name an
-# environment that really has a CUDA torch.
-_wants_cuda = SPECIES_BACKEND in ("torch-cuda", "torch")
-if _wants_cuda and "compare_conda_env" not in config:
-    raise WorkflowError(
-        f"species_matrix_backend={SPECIES_BACKEND!r} wants CUDA but "
-        f"compare_conda_env is not set, so compare would run in {CONDA_ENV!r} "
-        f"-- the CPU environment.\n"
-        f"  Either set species_matrix_backend: \"numpy\" (this pipeline's "
-        f"default),\n"
-        f"  or name a CUDA environment explicitly:\n"
-        f"      compare_conda_env: \"zipstrain_bifido_gpu\"\n")
-
-# compare_conda_env is STILL REQUIRED on CPU, for a different reason: --scope
-# and --compare-kernel are zipstrain 1.3.0 options, and `zipstrain_bifido` has
-# 1.2.2. The _gpu environment's name says which zipstrain it holds, not which
-# device it uses -- the device comes from --backend, which defaults to numpy
-# here. Profiles stay on CONDA_ENV so query profiles are made exactly the way
-# the shipped ones were.
-if COMPARE_ENV == CONDA_ENV:
-    sys.stderr.write(
-        f"WARNING: compare_conda_env is unset or equals conda_env "
-        f"({CONDA_ENV!r}).\n"
-        f"         The per-group stores emit --compare-kernel and --scope, "
-        f"which need\n"
-        f"         zipstrain >= 1.3.0. If that environment has 1.2.2 they will "
-        f"fail.\n")
-
 if False:           # mode: test is refused at the top of this file
     NAME    = config["run_name"]
     BASE    = Path(config.get("runs_dir", ROOT / "runs")) / NAME
@@ -418,96 +307,6 @@ GENOME_LIST = INCLUDED_META if RUN_QC else Path(config["genome_list"])
 # universe, so sample_metadata follows GENOME_LIST unless overridden.
 SAMPLE_METADATA = config.get("sample_metadata") or (
     str(INCLUDED_META) if RUN_QC else config.get("genome_list"))
-
-
-def activate(env: str, ld_preload: bool = True) -> str:
-    """Shell prelude that enters `env` before a rule's command.
-
-    ld_preload=False omits the LD_LIBRARY_PATH export below. That export exists
-    for the environments that mix conda-forge packages with pip wheels (the
-    zipstrain envs, because CUDA torch has to come from pip), and applying it
-    to an environment that does NOT need it is not free: prepending the env's
-    own lib directory can shadow a system library a conda-native binary was
-    linked against. CheckM2 is exactly that case -- DIAMOND and its model
-    stack come entirely from conda, so the export can only do harm there.
-    """
-    # `set +u` EXPLICITLY, not merely "don't turn -u on".
-    #
-    # SNAKEMAKE PREPENDS ITS OWN `set -euo pipefail; ` to every shell command.
-    # Verified by reading the command it actually ran:
-    #     set -euo pipefail;  set -eo pipefail; command -v conda ...
-    # So writing `set -eo pipefail` here accomplishes nothing for -u: `set -e`
-    # turns options ON and never clears one. -u has to be switched off.
-    #
-    # Why it must be off: conda's shell functions reference unset variables
-    # ($PS1, $_CE_CONDA, $CONDA_SHLVL on a fresh non-interactive shell), so -u
-    # during `conda activate` aborts inside conda's own code with an "unbound
-    # variable" that looks nothing like a conda problem -- and under Slurm the
-    # only thing that propagates is a non-zero exit code, i.e. "Reason:
-    # Unknown". It is switched back on after activation, because the rule
-    # bodies rely on it (compare's ${{SLURM_SCRATCH:-}} guard is written the way
-    # it is precisely because -u is in force there).
-    #
-    # pipefail is likewise ALWAYS on, whatever this prelude says, which is why
-    # every pipeline in this file has to be safe against its consumer exiting
-    # early -- see the -print -quit comments in checkm2 and profile_one.
-    prelude = 'set -eo pipefail; set +u; '
-    if CONDA_MODULE:
-        # `module` is a shell function, not a binary, so it is only available
-        # once the site's init script has been sourced. `ml` exists on Alpine
-        # login and compute nodes alike; the `|| true` keeps a site without it
-        # from failing here rather than at the conda call, where the error says
-        # something useful.
-        prelude += f'ml {CONDA_MODULE} 2>/dev/null || true; '
-    # EVERY shell brace below is DOUBLED. Snakemake runs .format() over the whole
-    # shell string, so a bash brace-group written `|| { echo ...; }` is parsed as
-    # a format field and the workflow dies at parse time with
-    #     NameError: The name ' echo "ERROR' is unknown in this context
-    # That is not a checkm2-specific failure -- it breaks every rule that calls
-    # activate(), which is all of them.
-    hint = (f" after 'ml {CONDA_MODULE}'" if CONDA_MODULE
-            else " and no conda_module is set in the config")
-    prelude += (
-    # `conda info --base` inside a command substitution: if conda is not on
-    # PATH this expands to empty, `source ""` fails, and under `set -e` the rule
-    # aborts with nothing but a non-zero exit code -- which is exactly the
-    # "Reason: Unknown" Slurm then reports. Checked explicitly so the log says
-    # which of the two things actually went wrong.
-    f'command -v conda >/dev/null || {{{{ echo "ERROR: conda not on PATH{hint}" >&2; exit 1; }}}}; '
-    'source "$(conda info --base)/etc/profile.d/conda.sh"; '
-    f'conda activate {env} || {{{{ echo "ERROR: conda activate {env} failed" >&2; exit 1; }}}}; '
-    'set -u; '
-    )
-    if not ld_preload:
-        return prelude
-    return prelude + (
-    # Put the env's own libstdc++ ahead of the system one.
-    #
-    # The env mixes conda-forge packages with pip wheels (torch and the nvidia-*
-    # runtime have to come from pip -- conda-forge ships only a CPU build).
-    # conda-forge binaries carry an RPATH back into the env and find
-    # $CONDA_PREFIX/lib/libstdc++.so.6; pip manylinux wheels carry no such
-    # RPATH and fall through to /lib64/libstdc++.so.6, which on these
-    # RHEL-family nodes stops at GLIBCXX_3.4.25. A wheel built against a newer
-    # toolchain then dies with
-    #     ImportError: /lib64/libstdc++.so.6: version `GLIBCXX_3.4.29' not found
-    # at import -- which is how this first showed up, in the profile rule, on a
-    # compute node, after the env had tested clean on a login node.
-    #
-    # Braces are DOUBLED: Snakemake runs .format() over every shell string, so a
-    # single-braced ${LD_LIBRARY_PATH:-} is read as a format field and fails
-    # with "The name 'LD_LIBRARY_PATH' is unknown in this context". ${{...:-}}
-    # rather than a bare $LD_LIBRARY_PATH because `set -u` is on above, and the
-    # bare form aborts the rule when the variable is unset, which it usually is
-    # under Slurm.
-    'export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${{LD_LIBRARY_PATH:-}}"; '
-    )
-
-
-# No module-level ACTIVATE constant: each rule names its own environment
-# inline, as activate(CONDA_ENV) / activate(COMPARE_ENV) / activate(CHECKM2_ENV),
-# so the environment a rule runs in is visible at the rule rather than three
-# definitions away.
 
 
 # ------------------------------------------------------ the genome universe --
@@ -757,10 +556,10 @@ rule checkm2:
         str(BENCH / "checkm2.tsv"),
     log:
         str(LOGS / "checkm2.log"),
+    conda:
+        ENV_CHECKM2
     shell:
-        # ld_preload=False: see activate(). CheckM2's stack is conda-native, so
-        # the LD_LIBRARY_PATH export can only shadow something.
-        activate(CHECKM2_ENV, ld_preload=False) + r"""
+        r"""
         mkdir -p $(dirname {log}) $(dirname {params.outdir})
         # Fail here, with the pattern named, rather than letting CheckM2 report
         # an empty input set as a successful run over nothing.
@@ -864,8 +663,10 @@ checkpoint qc_preprocess:
         str(BENCH / "qc_preprocess.tsv"),
     log:
         str(LOGS / "qc_preprocess.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) {params.outdir}
         python3 -I {params.scripts}/qc_preprocess.py \
             --candidates {input.candidates} \
@@ -921,8 +722,10 @@ rule simulate:
         str(BENCH / "simulate" / "{acc_s}.tsv"),
     log:
         str(LOGS / "simulate_{acc_s}.log"),
+    conda:
+        ENV_SIMULATE
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p {params.out} $(dirname {output.shard}) $(dirname {log})
         shopt -s nullglob
         HITS=({params.gdir}/{params.acc}*.fna {params.gdir}/{params.acc}*.fna.gz)
@@ -1000,8 +803,10 @@ rule bowtie2_index:
         str(BENCH / "bowtie2_index.tsv"),
     log:
         str(LOGS / "bowtie2_index.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) $(dirname {params.prefix})
         bowtie2-build --threads {threads} \
             {input.reference} {params.prefix} > {log} 2>&1
@@ -1052,8 +857,10 @@ rule bowtie2_map:
         str(BENCH / "bowtie2_map" / "{sample}.tsv"),
     log:
         str(LOGS / "bowtie2" / "{sample}.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) $(dirname {output.bam})
         # pipefail matters: without it a bowtie2 failure is masked by a
         # successful samtools sort and the rule "succeeds" with a truncated
@@ -1141,8 +948,10 @@ rule profile_assets:
         str(BENCH / "profile_assets.tsv"),
     log:
         str(LOGS / "profile_assets.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) {params.rundir}
         samtools faidx {input.reference}
         # One sample: the header plus the first data row. Same comma format
@@ -1190,8 +999,10 @@ rule profile_one:
         str(BENCH / "profile_one" / "{sample}.tsv"),
     log:
         str(LOGS / "profile_one" / "{sample}.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) {params.rundir}
         printf 'sample_name,bamfile\n%s,%s\n' "{wildcards.sample}" "$(readlink -f {input.bam})" \
             > {params.rundir}/sample.csv
@@ -1346,8 +1157,10 @@ rule genome_stats_long:
         str(BENCH / "genome_stats_long.tsv"),
     log:
         str(LOGS / "genome_stats_long.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) $(dirname {output.parquet})
         python3 -I {params.scripts}/collect_genome_stats.py \
             --profiles-dir {params.profiles} \
@@ -1396,8 +1209,10 @@ rule presence_exclusions:
         str(BENCH / "presence_exclusions.tsv"),
     log:
         str(LOGS / "presence_exclusions.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) {params.outdir}
         python3 -I {params.scripts}/presence_exclusions.py \
             --stats-long      {input.stats} \
@@ -1441,8 +1256,10 @@ checkpoint species_groups:
         str(BENCH / "species_groups.tsv"),
     log:
         str(LOGS / "species_groups.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) {params.outdir}
         python3 -I {params.scripts}/species_groups.py \
             --universe        {input.universe} \
@@ -1562,8 +1379,10 @@ rule species_store:
         str(BENCH / "species_store" / "{group}.tsv"),
     log:
         str(LOGS / "species_store" / "{group}.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(COMPARE_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) {params.rundir}
         n=$(( $(wc -l < {input.manifest}) - 1 ))
         echo "group {wildcards.group}: $n member(s), scope {params.scope}"
@@ -1705,8 +1524,10 @@ rule database:
         str(BENCH / "database.tsv"),
     log:
         str(LOGS / "database.log"),
+    conda:
+        ENV_ZIPSTRAIN
     shell:
-        activate(CONDA_ENV) + r"""
+        r"""
         mkdir -p $(dirname {log}) {params.dbdir}
         python3 -I {params.scripts}/assemble_database.py \
             --out-dir         {params.dbdir} \

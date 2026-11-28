@@ -28,6 +28,8 @@
 # benchmarks/species_store/*.tsv after the first run and tighten it.
 
 executor: slurm
+# Each rule's `conda:` env is built from workflow/envs/*.yaml into .snakemake/conda.
+software-deployment-method: conda
 jobs: 100
 
 cores: 32

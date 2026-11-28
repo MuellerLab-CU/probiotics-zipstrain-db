@@ -50,7 +50,6 @@ run_checkm2: true
 candidate_metadata: "CHANGE_ME"
 probiotics_dir:     "CHANGE_ME"
 checkm2_database:   "CHANGE_ME"
-checkm2_conda_env:  "checkm2"
 checkm2_threads: 16
 checkm2_extension: ".fna"       # CheckM2 cannot read gzipped FASTA
 checkm2_force: true             # it refuses to reuse an output directory
@@ -63,22 +62,10 @@ qc_max_length: 3300000
 qc_min_completeness: 95.0
 qc_max_contamination: 5.0
 
-conda_module: "miniforge"
-
 # ---- stage 2: reads -> profiles -----------------------------------------
 reference_fasta: "CHANGE_ME"
 reference_stb:   "CHANGE_ME"
 gtdb_taxonomy:   "CHANGE_ME"
-
-# TWO ENVIRONMENTS, AND THIS IS NOT ABOUT GPUs.
-#   conda_env          zipstrain 1.2.2 -- makes every profile, exactly as the
-#                      shipped ones were made
-#   compare_conda_env  zipstrain 1.3.0 -- the per-group stores emit --scope and
-#                      --compare-kernel, which 1.2.2 does not have
-# The _gpu name says which zipstrain the environment holds, not which device
-# it uses. The device comes from species_matrix_backend, which is numpy here.
-conda_env: "zipstrain_bifido"
-compare_conda_env: "zipstrain_bifido_gpu"
 
 # GTDB IS LEFT UNTOUCHED, as before: no probiotic maps to B. animalis_B or the
 # two sp959* MAG references, so they are positive markers for their groups
