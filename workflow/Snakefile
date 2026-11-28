@@ -51,6 +51,8 @@ import shlex
 import sys
 from pathlib import Path
 
+import yaml
+
 
 # bash, explicitly: under bash Snakemake prefixes every shell rule with
 # `set -euo pipefail;`, and the rules use brace groups and arrays. Under sh none
@@ -79,6 +81,42 @@ if MODE == "test":
 
 ROOT       = Path(config.get("root", ".")).resolve()
 SCRIPTS    = ROOT / "scripts"
+
+# ---- taxon settings ------------------------------------------------------
+# Everything specific to the taxon lives in config/taxa/<taxon>.yaml, named by
+# taxon_config, and is merged into `config` here before anything reads it. A key
+# may be set in only one of the two files, so the value in force is never
+# ambiguous, and the taxon file may hold only taxon keys.
+TAXON_KEYS_REQUIRED = ("gtdb_taxa", "gtdb_include_split_taxa", "reference_tag",
+                       "qc_min_length", "qc_max_length", "qc_tier1_min_n50")
+TAXON_KEYS = TAXON_KEYS_REQUIRED + ("subspecies_rules",)
+if "taxon_config" not in config:
+    raise WorkflowError("config is missing taxon_config, the taxon settings file "
+                        "(e.g. config/taxa/bifidobacterium.yaml).")
+TAXON_CONFIG = Path(config["taxon_config"])
+if not TAXON_CONFIG.is_absolute():
+    TAXON_CONFIG = ROOT / TAXON_CONFIG
+if not TAXON_CONFIG.is_file():
+    raise WorkflowError(f"taxon_config not found: {TAXON_CONFIG}")
+with open(TAXON_CONFIG) as _fh:
+    _taxon = yaml.safe_load(_fh) or {}
+if not isinstance(_taxon, dict):
+    raise WorkflowError(f"{TAXON_CONFIG} must be a mapping of key: value")
+_problems = []
+_unknown = sorted(set(_taxon) - set(TAXON_KEYS))
+if _unknown:
+    _problems.append(f"not taxon settings (move them to the run config): {', '.join(_unknown)}")
+_missing = [k for k in TAXON_KEYS_REQUIRED if k not in _taxon]
+if _missing:
+    _problems.append(f"missing: {', '.join(_missing)}")
+_both = sorted(set(_taxon) & set(config))
+if _both:
+    _problems.append(f"also set in the run config or --config (set them in one place): "
+                     f"{', '.join(_both)}")
+if _problems:
+    raise WorkflowError(f"{TAXON_CONFIG}:\n  " + "\n  ".join(_problems))
+config.update(_taxon)
+
 GENOME_DIR = Path(config["probiotics_dir"])
 
 # ---- reference data (rules/refdata.smk) ----------------------------------

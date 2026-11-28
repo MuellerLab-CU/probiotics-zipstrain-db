@@ -35,18 +35,18 @@ mode: build
 panel_name: "CHANGE_ME"      # -> <panel_db_dir>/<panel_name>/; new for every build
 
 root: "."
+
+# Taxon settings: GTDB taxa, reference tag, subspecies rules, genome-size QC bounds.
+taxon_config: "config/taxa/bifidobacterium.yaml"
 panel_db_dir: "CHANGE_ME"
 
 # ---- reference data -----------------------------------------------------
 # Built once into <panel_db_dir>/ref_db/ and shared by every build there:
 # GTDB species representatives for gtdb_taxa, downloaded from NCBI, plus the
-# CheckM2 database. Give each distinct taxon set its own reference_tag.
+# CheckM2 database. The taxon (gtdb_taxa, reference_tag, ...) comes from taxon_config.
 gtdb_release: 232
 gtdb_release_dir: "232.0"
 gtdb_base_url: "https://data.ace.uq.edu.au/public/gtdb/data/releases"
-gtdb_taxa: ["g__Bifidobacterium"]
-gtdb_include_split_taxa: false
-reference_tag: "bifidobacterium"
 # NCBI API key, as a line `export NCBI_API_KEY=...` in a chmod 600 file. Optional.
 ncbi_api_key_file: "~/.ncbi_api_key"
 # Stop if any requested accession is missing from the NCBI download.
@@ -66,18 +66,11 @@ checkm2_threads: 16
 checkm2_extension: ".fna"       # CheckM2 cannot read gzipped FASTA
 checkm2_force: true             # it refuses to reuse an output directory
 
-# Subspecies labelling is data, not code, so the workflow stays taxon-agnostic.
-subspecies_rules: "config/subspecies_rules_bifidobacterium.tsv"
-
 # Tiering. Tier1: assembly level in qc_complete_levels, <= qc_tier1_max_contigs,
 # N50 >= qc_tier1_min_n50, length in bounds. Tier2: <= qc_tier2_max_contigs,
 # N50 >= qc_tier2_min_n50, length in bounds, completeness/contamination within
-# limits. Anything else is Rejected with a reason.
-# Taxon genome size -- required, no default:
-qc_min_length: 1700000
-qc_max_length: 3300000
-qc_tier1_min_n50: 1700000
-# Generic:
+# limits. Anything else is Rejected with a reason. The genome-size bounds
+# (qc_min_length, qc_max_length, qc_tier1_min_n50) are in taxon_config.
 qc_min_completeness: 95.0
 qc_max_contamination: 5.0
 qc_tier1_max_contigs: 3

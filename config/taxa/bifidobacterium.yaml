@@ -1,0 +1,20 @@
+# Taxon settings for Bifidobacterium. The run config names this file as
+# taxon_config; every key here must be absent from the run config.
+
+# GTDB labels whose species representatives form the mapping reference.
+gtdb_taxa: ["g__Bifidobacterium"]
+# Also take GTDB's suffixed split genera (Bifidobacterium_A, _B, ...), which
+# NCBI still calls Bifidobacterium. Without them, a product genome GTDB places
+# in a split genus has no representative to map to.
+gtdb_include_split_taxa: true
+# Names the cached reference in ref_db. A different taxon set needs a new tag:
+# the old reference is protected and is never rebuilt in place.
+reference_tag: "bifidobacterium_split"
+
+# Optional: species/marker/label rules giving species_subsp.
+subspecies_rules: "config/subspecies_rules_bifidobacterium.tsv"
+
+# Genome-size dependent QC bounds (bp).
+qc_min_length: 1700000
+qc_max_length: 3300000
+qc_tier1_min_n50: 1700000
