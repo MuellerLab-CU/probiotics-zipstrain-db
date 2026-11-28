@@ -527,7 +527,7 @@ def check_sample_names(reads_csv, wildcards=None):
             f"sample names in {reads_csv} do not match the ones the DAG "
             f"derived.\n  only in reads.csv: {only_sim}\n"
             f"  only in the DAG   : {only_dag}\n"
-            f"sample_name() in the Snakefile and in 02c_simulate_sweep.py have "
+            f"sample_name() in the Snakefile and in simulate_reads.py have "
             f"drifted; make them agree.")
 
 
@@ -762,23 +762,12 @@ checkpoint qc_preprocess:
 # ====================================================== 2. reads -> profiles ==
 
 rule simulate:
-    """Simulate the whole depth ladder for one genome, all seeds.
+    """Simulate reads for one genome: every depth and seed configured.
 
-    The FASTQs are declared outputs, not side effects. They used to be
-    undeclared because `zipstrain map` took only reads.csv and found the files
-    itself; now that bowtie2_map consumes one pair per job, Snakemake has to
-    know which rule produces them or it reports MissingInputException for every
-    sample.
-
-    Declaring them also makes the depth ladder a tracked dependency: adding a
-    rung to `depths` makes these outputs missing, so the genome is re-simulated
-    instead of Snakemake calling the shard CSV up to date. 02c agrees -- its
-    resume marker hashes the depth list, so a new ladder is a new marker and it
-    redoes the work rather than skipping it.
-
-    `genomes` is an input even though the shell does not read it: it makes the
-    dependency on the genome universe real rather than incidental, so this
-    cannot be scheduled before qc_preprocess has decided which genomes exist.
+    The FASTQs are declared outputs because bowtie2_map consumes one pair per
+    job; declaring them also means a new depth or seed makes them missing, so
+    the genome is simulated again. Reads are deterministic: the same genome,
+    settings and seed give byte-identical FASTQs.
     """
     input:
         # The genome's own FASTA, so changing it reruns this genome only.
@@ -814,7 +803,7 @@ rule simulate:
     shell:
         r"""
         mkdir -p {params.out} $(dirname {output.shard}) $(dirname {log})
-        python3 -I {params.scripts}/02c_simulate_sweep.py \
+        python3 -I {params.scripts}/simulate_reads.py \
             --genome    {input.genome} \
             --outdir    {params.out} \
             --reads-csv {output.shard} \

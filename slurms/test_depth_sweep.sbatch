@@ -46,7 +46,7 @@ set -euo pipefail
 # even when the script then cds elsewhere.
 INVOKED_FROM="$PWD"
 
-if [[ -n "${SLURM_SUBMIT_DIR:-}" && -f "$SLURM_SUBMIT_DIR/scripts/02c_simulate_sweep.py" ]]; then
+if [[ -n "${SLURM_SUBMIT_DIR:-}" && -f "$SLURM_SUBMIT_DIR/scripts/simulate_reads.py" ]]; then
     ROOT="$SLURM_SUBMIT_DIR"
 else
     ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -190,7 +190,7 @@ for f in "$GTDB_FASTA" "$GTDB_STB"; do
     [[ -n "$f" ]] || { echo "ERROR: --gtdb-fasta and --gtdb-stb are required" >&2; exit 2; }
     [[ -f "$f" ]] || { echo "ERROR: not found: $f" >&2; exit 1; }
 done
-for f in scripts/02c_simulate_sweep.py scripts/03_zipstrain_sweep.sh; do
+for f in scripts/simulate_reads.py scripts/03_zipstrain_sweep.sh; do
     [[ -e "$f" ]] || { echo "ERROR: not found: $f (ROOT=$ROOT)" >&2; exit 1; }
 done
 
@@ -277,7 +277,7 @@ SIM_ARGS=(--genome "$GENOME" --outdir "$FASTQ_DIR"
 [[ "$ERROR_FREE" == "1" ]] && SIM_ARGS+=(--error-free)
 
 run_step "simulate" "$FASTQ_DIR" \
-    python3 -I scripts/02c_simulate_sweep.py "${SIM_ARGS[@]}"
+    python3 -I scripts/simulate_reads.py "${SIM_ARGS[@]}"
 
 # ---- 2+3. map and profile ------------------------------------------------
 # --pilot is only consulted by the compare step, which --stop-after skips;

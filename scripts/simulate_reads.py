@@ -1,33 +1,23 @@
 #!/usr/bin/env python3
-"""Simulate the depth sweep for the pilot genomes.
- 
-One ART run per (genome, seed) at the maximum depth, then NESTED subsampling
-down the ladder: the 1x set is a strict subset of the 2x set, which is a strict
-subset of the 5x set, and so on. Depth is then the only thing varying between
-levels, so the depth-vs-recovery curve carries no between-draw noise. Running
-ART once per depth instead would cost 88x of simulation per genome rather than
-50x AND make every level an independent draw.
- 
-Nesting is achieved by shuffling the read-pair indices once per (genome, seed)
-and giving depth d the first round(N * d/max) of that shuffle. A single
-streaming pass then writes every depth at once.
- 
-Note: ART emits reads contig by contig, so a subsample must be random over the
-whole file. Truncating with `head` would hand you only the first contigs of a
-draft assembly -- on a 156-contig Tier2 genome that is a severe bias.
- 
-All seeds derive from (accession, seed, depth), so re-running reproduces the
-same reads byte for byte.
- 
+"""Simulate paired-end Illumina reads for genomes with ART (art_illumina).
+
+The pipeline runs this once per genome (--genome), at one depth and one seed,
+with --error-free. It also takes a table of accessions plus a genome folder
+(--pilot/--genome-dir) and a ladder of depths and seeds, for depth experiments.
+
+One ART run per (genome, seed) at the highest depth; every lower depth is a
+nested subsample of it (1x is a subset of 2x, and so on), so depth is the only
+thing varying between levels. Nesting uses one shuffle of the read pairs per
+(genome, seed), so a subsample is random over the whole genome rather than the
+first contigs ART happened to write.
+
+Every random seed -- ART's and the shuffle's -- is derived from the accession
+and --seeds, so the same genome, settings and seed give byte-identical reads.
+
 Usage
-  02c_simulate_sweep.py \
-      --pilot      pilot_genomes.tsv \
-      --genome-dir panel_genomes/ \
-      --outdir     02_bifido_probiotics_fastq \
-      --reads-csv  02_bifido_probiotics_fastq/reads.csv
- 
-  # one genome only, for a Slurm array task
-  02c_simulate_sweep.py ... --only GCF_000196555.1
+  simulate_reads.py --genome GCF_000196555.1.fna --outdir fastq/ \
+      --reads-csv fastq/reads_shards/GCF_000196555_1.csv \
+      --depths 100 --seeds 1 --error-free
 """
 from __future__ import annotations
  
@@ -132,9 +122,9 @@ def run_art(art: str, genome: Path, out_prefix: Path, depth: float, seed: int,
            "-na", "-q", "-rs", str(seed), "-o", str(out_prefix)]
     if error_free:
         # ART has no error-free FASTQ switch (-ef writes a zero-error SAM).
-        # Zeroing the indel rates and shifting quality up by 60 dB drops the
-        # substitution rate to 1e-6 of the profile, which is error-free for
-        # practical purposes.
+        # Zeroing the indel rates and raising every base quality by 60 cuts
+        # ART's errors to about 5e-6 per base (measured: HS25, 150 bp, mapped
+        # back and NM counted), against about 2e-3 with the default profile.
         cmd += ["-ir", "0", "-ir2", "0", "-dr", "0", "-dr2", "0",
                 "-qs", "60", "-qs2", "60"]
     proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -215,7 +205,7 @@ def main() -> None:
                     help="directory holding the panel genome FASTAs")
     ap.add_argument("--outdir", required=True, type=Path)
     ap.add_argument("--reads-csv", type=Path,
-                    help="reads table for `zipstrain map` "
+                    help="output table of sample_name,reads1,reads2 "
                          "(default: <outdir>/reads.csv)")
     ap.add_argument("--depths", default=DEFAULT_DEPTHS,
                     help=f"comma-separated ladder (default: {DEFAULT_DEPTHS})")
@@ -229,8 +219,8 @@ def main() -> None:
     ap.add_argument("--frag-mean", type=int, default=350)
     ap.add_argument("--frag-sd", type=int, default=50)
     ap.add_argument("--error-free", action="store_true",
-                    help="near-zero error reads (for building panel reference "
-                         "profiles, not for the sweep)")
+                    help="near-zero error reads (about 5e-6 per base); used for "
+                         "database profiles")
     ap.add_argument("--keep-maxdepth-fastq", action="store_true",
                     help="keep the uncompressed ART output (debugging)")
     args = ap.parse_args()
