@@ -32,3 +32,7 @@ __pycache__/
 
 # site-specific values (real paths, accounts); committed configs hold CHANGE_ME
 config/*.local.yaml
+
+# run outputs: launcher logs (sbatch --output=logs/...) and the env preflight
+logs/
+envcheck/
