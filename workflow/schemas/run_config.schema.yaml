@@ -1,0 +1,82 @@
+# Schema for the run config (config/run_build_cpu.yaml and its .local copy),
+# checked at startup. Unknown keys are errors, so a typo cannot silently fall
+# back to a default. Booleans must be real true/false: in Python "false" in
+# quotes is true. Cross-field rules (e.g. read length vs ART profile) are in the
+# Snakefile, next to where this is checked.
+$schema: "http://json-schema.org/draft-07/schema#"
+type: object
+additionalProperties: false
+
+definitions:
+  abspath: {type: string, pattern: "^/", description: "an absolute path"}
+  threads: {type: integer, minimum: 1}
+
+properties:
+  # ---- inputs and outputs ----
+  probiotics_dir:     {$ref: "#/definitions/abspath"}
+  candidate_metadata: {$ref: "#/definitions/abspath"}
+  genome_list:        {$ref: "#/definitions/abspath"}
+  sample_metadata:    {$ref: "#/definitions/abspath"}
+  panel_db_dir:       {$ref: "#/definitions/abspath"}
+  panel_name:
+    type: string
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    description: "a plain directory name: letters, digits, '.', '_' or '-'"
+  taxon_config: {type: string, minLength: 1}
+  root:         {type: string, minLength: 1}
+
+  # ---- reference data ----
+  gtdb_release:     {type: integer, minimum: 1}
+  gtdb_release_dir: {type: string, pattern: "^[0-9]+(\\.[0-9]+)?$"}
+  gtdb_base_url:    {type: string, pattern: "^https?://"}
+  ncbi_api_key_file: {type: string, minLength: 1}
+  allow_missing_reference_genomes: {type: boolean}
+
+  # ---- 1. quality control ----
+  run_checkm2:       {type: boolean}
+  checkm2_threads:   {$ref: "#/definitions/threads"}
+  checkm2_extension: {type: string, pattern: "^\\.[A-Za-z0-9.]+$"}
+  checkm2_force:     {type: boolean}
+
+  # ---- 2. read simulation ----
+  build_depth:   {type: number, exclusiveMinimum: 0}
+  build_seed:    {type: integer, minimum: 0}
+  error_free:    {type: boolean}
+  sim_read_len:  {type: integer, minimum: 30}
+  sim_frag_mean: {type: integer, minimum: 1}
+  sim_frag_sd:   {type: integer, minimum: 0}
+  sim_seqsys:
+    enum: [GA1, GA2, HS10, HS20, HS25, HSXn, HSXt, MinS, MSv1, MSv3, NS50]
+    description: "an ART built-in quality profile"
+
+  # ---- 3. mapping ----
+  bowtie2_build_threads: {$ref: "#/definitions/threads"}
+  bowtie2_threads:       {$ref: "#/definitions/threads"}
+  bowtie2_extra:         {type: string}
+  samtools_sort_threads: {$ref: "#/definitions/threads"}
+  samtools_sort_mem:     {type: string, pattern: "^[0-9]+[KMG]?$"}
+  samtools_view_flags:   {type: string}
+
+  # ---- 4. profiling ----
+  profile_threads: {$ref: "#/definitions/threads"}
+
+  # ---- 5. presence rules ----
+  presence_min_breadth: {type: number, minimum: 0, maximum: 1}
+
+  # ---- 6. species-group stores ----
+  ani_method:
+    type: string
+    pattern: "^(popani|conani|cosani_(0?\\.[0-9]+|1(\\.0+)?))$"
+  min_cov:                 {type: integer, minimum: 1}
+  species_matrix_kernel:   {enum: [anchor, block]}
+  species_calculate:       {type: string, minLength: 1}
+  species_matrix_backend:  {enum: [numpy, torch, torch-cpu, torch-cuda, torch-mps]}
+  species_memory_limit_gb: {type: number, exclusiveMinimum: 0}
+  species_threads:         {$ref: "#/definitions/threads"}
+  species_min_members:     {type: integer, minimum: 1}
+  compare_scratch:         {type: boolean}
+  compare_scratch_min_gb:  {type: number, minimum: 0}
+
+  # ---- 7. the database ----
+  build_database: {type: boolean}
+  ship_profiles:  {enum: [all, singletons_only, none]}

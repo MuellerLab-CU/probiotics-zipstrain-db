@@ -1,0 +1,33 @@
+# Schema for a taxon file (config/taxa/<taxon>.yaml), checked at startup.
+# Unknown keys are errors; the genome-size keys are required because a new
+# taxon must not inherit another taxon's bounds.
+$schema: "http://json-schema.org/draft-07/schema#"
+type: object
+additionalProperties: false
+required: [gtdb_taxa, gtdb_include_split_taxa, reference_tag,
+           qc_min_length, qc_max_length, qc_tier1_min_n50]
+
+properties:
+  gtdb_taxa:
+    type: array
+    minItems: 1
+    items:
+      type: string
+      pattern: "^[dpcofgs]__\\S.*$"
+      description: "a GTDB label such as g__Bifidobacterium"
+  gtdb_include_split_taxa: {type: boolean}
+  reference_tag: {type: string, pattern: "^[A-Za-z0-9_-]+$"}
+  subspecies_rules: {type: string, minLength: 1}
+
+  qc_min_length:    {type: integer, minimum: 1}
+  qc_max_length:    {type: integer, minimum: 1}
+  qc_tier1_min_n50: {type: integer, minimum: 1}
+  qc_min_completeness:  {type: number, minimum: 0, maximum: 100}
+  qc_max_contamination: {type: number, minimum: 0, maximum: 100}
+  qc_tier1_max_contigs: {type: integer, minimum: 1}
+  qc_tier2_max_contigs: {type: integer, minimum: 1}
+  qc_tier2_min_n50:     {type: integer, minimum: 1}
+  qc_complete_levels:
+    type: array
+    minItems: 1
+    items: {enum: ["Complete Genome", "Chromosome", "Scaffold", "Contig"]}

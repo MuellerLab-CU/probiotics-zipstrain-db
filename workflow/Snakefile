@@ -41,6 +41,7 @@ import shlex
 import sys
 from pathlib import Path
 
+import jsonschema
 import yaml
 from snakemake.settings.types import DeploymentMethod
 
@@ -71,20 +72,58 @@ if not (SCRIPTS / "qc_preprocess.py").is_file():
     raise WorkflowError(f"{SCRIPTS}/ not found from {Path.cwd()}: run Snakemake from the "
                         f"project root (the launcher does this with --chdir).")
 
+# ---- checking the config -------------------------------------------------
+# Two files: the run config (where things are, how to run) and the taxon file it
+# names (what is specific to the taxon). Each is checked against its schema in
+# workflow/schemas/ before anything reads it. Unknown keys, wrong types and
+# out-of-range values stop the run here, every problem listed at once.
+_SCHEMAS = Path(workflow.basedir) / "schemas"
+
+
+def _load_schema(name):
+    with open(_SCHEMAS / name) as fh:
+        return yaml.safe_load(fh)
+
+
+_RUN_SCHEMA = _load_schema("run_config.schema.yaml")
+_TAXON_SCHEMA = _load_schema("taxon_config.schema.yaml")
+
+
+def _schema_errors(data, schema, other_schema, other_file):
+    """Problems in `data`, one line each. A key the schema does not know is
+    reported as belonging in the other file when that file knows it."""
+    errs = []
+    for k in sorted(set(data) - set(schema["properties"])):
+        errs.append(f"{k}: belongs in the {other_file}" if k in other_schema["properties"]
+                    else f"{k}: not a known setting (a typo?)")
+    for e in sorted(jsonschema.Draft7Validator(schema).iter_errors(data),
+                    key=lambda e: [str(x) for x in e.path]):
+        if e.validator == "additionalProperties":
+            continue                                   # reported above, with a hint
+        where = ".".join(str(x) for x in e.path) or "(file)"
+        hint = e.schema.get("description")
+        errs.append(f"{where}: {e.message}" + (f" (expected {hint})" if hint else ""))
+    return errs
+
+
+def _fail(title, problems):
+    raise WorkflowError(title + "\n" + "".join(f"  {p}\n" for p in problems))
+
+
+# Missing and still-template values first: those messages explain themselves.
+_required = ["probiotics_dir", "panel_db_dir", "panel_name", "taxon_config",
+             "candidate_metadata" if config.get("run_checkm2", True) is not False else "genome_list"]
+_missing = [k for k in _required if not str(config.get(k) or "").strip()]
+_unfilled = sorted(k for k, v in config.items() if isinstance(v, str) and v.strip() == "CHANGE_ME")
+if _missing or _unfilled:
+    _fail("the run config needs these set:",
+          [f"{k}: missing" for k in _missing] + [f"{k}: still CHANGE_ME" for k in _unfilled])
+_run_errs = _schema_errors(config, _RUN_SCHEMA, _TAXON_SCHEMA, "taxon file (taxon_config)")
+
 # ---- taxon settings ------------------------------------------------------
-# Everything specific to the taxon lives in config/taxa/<taxon>.yaml, named by
-# taxon_config, and is merged into `config` here before anything reads it. A key
-# may be set in only one of the two files, so the value in force is never
-# ambiguous, and the taxon file may hold only taxon keys.
-TAXON_KEYS_REQUIRED = ("gtdb_taxa", "gtdb_include_split_taxa", "reference_tag",
-                       "qc_min_length", "qc_max_length", "qc_tier1_min_n50")
-TAXON_KEYS = TAXON_KEYS_REQUIRED + (
-    "subspecies_rules", "qc_min_completeness", "qc_max_contamination",
-    "qc_tier1_max_contigs", "qc_tier2_max_contigs", "qc_tier2_min_n50",
-    "qc_complete_levels")
-if "taxon_config" not in config:
-    raise WorkflowError("config is missing taxon_config, the taxon settings file "
-                        "(e.g. config/taxa/bifidobacterium.yaml).")
+# Everything specific to the taxon lives in config/taxa/<taxon>.yaml and is
+# merged into `config` here, before anything reads it. A key may be set in only
+# one of the two files, so the value in force is never ambiguous.
 TAXON_CONFIG = Path(config["taxon_config"])
 if not TAXON_CONFIG.is_absolute():
     TAXON_CONFIG = ROOT / TAXON_CONFIG
@@ -94,34 +133,40 @@ with open(TAXON_CONFIG) as _fh:
     _taxon = yaml.safe_load(_fh) or {}
 if not isinstance(_taxon, dict):
     raise WorkflowError(f"{TAXON_CONFIG} must be a mapping of key: value")
-_problems = []
-_unknown = sorted(set(_taxon) - set(TAXON_KEYS))
-if _unknown:
-    _problems.append(f"not taxon settings (move them to the run config): {', '.join(_unknown)}")
-_missing = [k for k in TAXON_KEYS_REQUIRED if k not in _taxon]
-if _missing:
-    _problems.append(f"missing: {', '.join(_missing)}")
-_both = sorted(set(_taxon) & set(config))
-if _both:
-    _problems.append(f"also set in the run config or --config (set them in one place): "
-                     f"{', '.join(_both)}")
-if _problems:
-    raise WorkflowError(f"{TAXON_CONFIG}:\n  " + "\n  ".join(_problems))
+_tax_errs = _schema_errors(_taxon, _TAXON_SCHEMA, _RUN_SCHEMA, "run config")
+_tax_errs += [f"{k}: still CHANGE_ME" for k, v in sorted(_taxon.items())
+              if isinstance(v, str) and v.strip() == "CHANGE_ME"]
+_tax_errs += [f"{k}: also set in the run config or --config; set it in one place"
+              for k in sorted(set(_taxon) & set(config)) if k in _TAXON_SCHEMA["properties"]]
+if _run_errs or _tax_errs:
+    raise WorkflowError(
+        "".join(f"{title}\n" + "".join(f"  {e}\n" for e in errs)
+                for title, errs in (("the run config has problems:", _run_errs),
+                                    (f"{TAXON_CONFIG} has problems:", _tax_errs)) if errs))
 config.update(_taxon)
 
-# ---- required inputs -----------------------------------------------------
-# Where the genomes are and where the build goes are always the user's choice:
-# no defaults, and a template value left as CHANGE_ME is an error rather than a
-# directory of that name.
-_required = ["probiotics_dir", "panel_db_dir", "panel_name",
-             "candidate_metadata" if config.get("run_checkm2", True) else "genome_list"]
-_missing = [k for k in _required if not str(config.get(k) or "").strip()]
-_unfilled = sorted(k for k, v in config.items() if isinstance(v, str) and v.strip() == "CHANGE_ME")
-if _missing or _unfilled:
-    raise WorkflowError(
-        "the run config needs these set:\n"
-        + "".join(f"  {k}: missing\n" for k in _missing)
-        + "".join(f"  {k}: still CHANGE_ME\n" for k in _unfilled))
+# ---- rules across settings -------------------------------------------------
+# ART's built-in profiles have a maximum read length (ART 2.5.8 documentation).
+_ART_MAX_READ_LEN = {"GA1": 44, "GA2": 75, "HS10": 100, "HS20": 100, "HS25": 150,
+                     "HSXn": 150, "HSXt": 150, "MinS": 50, "MSv1": 250, "MSv3": 250,
+                     "NS50": 75}
+_rl, _ss = config.get("sim_read_len", 150), config.get("sim_seqsys", "HS25")
+_cross = []
+if config["qc_min_length"] >= config["qc_max_length"]:
+    _cross.append(f"qc_min_length ({config['qc_min_length']}) must be below "
+                  f"qc_max_length ({config['qc_max_length']})")
+if config.get("qc_tier1_max_contigs", 3) > config.get("qc_tier2_max_contigs", 250):
+    _cross.append("qc_tier1_max_contigs must not exceed qc_tier2_max_contigs")
+if config.get("qc_tier2_min_n50", 20_000) > config["qc_tier1_min_n50"]:
+    _cross.append("qc_tier2_min_n50 must not exceed qc_tier1_min_n50")
+if _rl > _ART_MAX_READ_LEN[_ss]:
+    _cross.append(f"sim_read_len {_rl} is longer than ART profile {_ss} allows "
+                  f"({_ART_MAX_READ_LEN[_ss]}); use a different sim_seqsys, e.g. MSv3")
+if config.get("sim_frag_mean", 350) < _rl:
+    _cross.append(f"sim_frag_mean ({config.get('sim_frag_mean', 350)}) is shorter than "
+                  f"sim_read_len ({_rl})")
+if _cross:
+    _fail("the settings contradict each other:", _cross)
 
 GENOME_DIR = Path(config["probiotics_dir"])
 
@@ -194,12 +239,6 @@ CANDIDATES   = Path(config["candidate_metadata"]) if config.get("candidate_metad
 CHECKM2_EXT  = config.get("checkm2_extension", ".fna")
 CHECKM2_FORCE = bool(config.get("checkm2_force", True))
 SUBSP_RULES  = config.get("subspecies_rules")
-# Genome-size dependent, so required: a new taxon must not inherit these.
-_missing_qc = [k for k in ("qc_min_length", "qc_max_length", "qc_tier1_min_n50")
-               if k not in config]
-if _missing_qc:
-    raise WorkflowError(f"config is missing {', '.join(_missing_qc)}; these depend on "
-                        f"the taxon's genome size and have no default.")
 QC_MIN_LENGTH        = int(config["qc_min_length"])
 QC_MAX_LENGTH        = int(config["qc_max_length"])
 QC_TIER1_MIN_N50     = int(config["qc_tier1_min_n50"])
@@ -304,27 +343,6 @@ SIM_READ_LEN  = int(config.get("sim_read_len", 150))
 SIM_FRAG_MEAN = int(config.get("sim_frag_mean", 350))
 SIM_FRAG_SD   = int(config.get("sim_frag_sd", 50))
 SIM_SEQSYS    = str(config.get("sim_seqsys", "HS25"))
-
-# build_compare / build_dereplicate are gone. Fail loudly rather than silently
-# ignoring them, so an old config is not reused in the belief that it still
-# dereplicates.
-for _dead in ("build_compare", "build_dereplicate", "compare_method",
-              "matrix_backend", "matrix_kernel", "calculate",
-              "derep_popani", "derep_sweep", "derep_mode",
-              "derep_min_positions", "derep_tier_col",
-              "derep_completeness_col", "derep_contamination_col",
-              "compare_keep_store"):
-    if _dead in config:
-        raise WorkflowError(
-            f"{_dead!r} is set, but this pipeline has no global all-vs-all and "
-            f"no dereplication step.\n"
-            f"  Every included genome goes into its group's store directly, so "
-            f"there is no\n"
-            f"  pair table to cluster and no representative to choose. Remove "
-            f"the key.\n"
-            f"  (The per-group equivalents are species_matrix_kernel, "
-            f"species_calculate and\n"
-            f"   species_matrix_backend.)")
 
 if "," in DEPTHS or "," in SEEDS:
     raise WorkflowError(
