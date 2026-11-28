@@ -1,0 +1,8 @@
+name: pzdb-simulate
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12.16
+  - art=2016.06.05
+  - pigz=2.8

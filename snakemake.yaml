@@ -1,0 +1,12 @@
+# The launcher's environment: create once by hand, then run slurms/run_snakemake.sbatch.
+#   conda env create -f snakemake.yaml
+name: snakemake
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.13.18
+  - snakemake=9.13.2
+  - snakemake-minimal=9.13.2
+  - snakemake-executor-plugin-slurm=2.8.0
+  - snakemake-executor-plugin-slurm-jobstep=0.6.1

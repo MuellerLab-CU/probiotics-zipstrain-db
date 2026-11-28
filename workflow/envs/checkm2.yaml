@@ -1,0 +1,13 @@
+name: pzdb-checkm2
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12.15
+  - checkm2=1.1.0
+  - diamond=2.2.8
+  - prodigal=2.6.3
+  - lightgbm=4.4.0
+  - scikit-learn=1.9.1
+  - tensorflow=2.18.0
+  - numpy=2.5.5

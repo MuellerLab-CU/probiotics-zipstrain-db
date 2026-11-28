@@ -1,0 +1,9 @@
+name: pzdb-refdata
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12.16
+  - ncbi-datasets-cli=18.41.1
+  - curl=8.23.0
+  - unzip=6.0
