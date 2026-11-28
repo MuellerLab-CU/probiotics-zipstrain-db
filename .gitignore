@@ -1,0 +1,31 @@
+# local-only: the 1.2.0 build, kept as the reference for what it did
+bifido-zipstrain-db-legacy/
+
+# local-only: agent working documents
+CLAUDE.md
+.claude/
+
+# local-only until the pipeline is final; rewritten as the published README
+docs/
+
+# reference data cache and build outputs
+results/
+.snakemake/
+refdata/
+*.tar.zst
+*.tar.gz
+
+# data
+*.bam
+*.bam.bai
+*.parquet
+*.h5
+*.duckdb
+*.fna
+*.fna.gz
+*.fastq.gz
+
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
