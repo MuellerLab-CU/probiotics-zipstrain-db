@@ -1,0 +1,1757 @@
+# Probiotic strain fingerprinting -- QC, simulate, map, profile, compare,
+# dereplicate, and build the shippable per-species comparison database.
+#
+# Taxon-agnostic: nothing below names Bifidobacterium. Point it at a different
+# stage-01 reference, a different candidate table and a different subspecies
+# rules file and it runs the same way.
+#
+# TWO MODES, set by `mode:` in the config.
+#
+#   test   Characterise the method. Several depths x several seeds over a
+#          small selected set. Produces stability and uniqueness curves.
+#          Everything lands in runs/<run_name>/ and is disposable.
+#
+#   build  Produce the panel database. ONE depth, ONE seed, over the whole
+#          candidate set, and then everything downstream of it. Lands in
+#          panel_db/<panel_name>/ rather than in a run folder -- a database
+#          buried inside runs/2026-10-21_test/ is one someone will delete.
+#
+# BUILD-MODE STAGES, in order:
+#   1. checkm2            quality-score every candidate genome
+#      qc_preprocess      (CHECKPOINT) tier them, annotate, drop the rejects
+#   2. simulate -> bowtie2_map -> profile_one -> profile_db -> compare
+#   3. genome_stats_long  gather the per-sample mapping statistics
+#      presence_exclusions apply the double-mapping rule and the no-hit rule
+#      compare_filtered   restrict compare to presence-backed comparisons
+#   4. dereplicate        cluster, pick representatives, record synonyms
+#   5. species_groups     (CHECKPOINT) assign reps to GTDB reference groups
+#      species_store      per-group scoped matrix store, built once
+#      database           assemble the shippable artifact
+#
+# WHY TWO CHECKPOINTS.  Snakemake builds its DAG from path strings before any
+# job runs, so a rule scattered over a list that a JOB produces cannot be
+# expanded up front. Two lists here are produced rather than configured: the
+# included-genome set comes out of CheckM2, and the group set comes out of
+# dereplication. Each is therefore a `checkpoint`, and the rules that aggregate
+# over them resolve their inputs through `checkpoints.<name>.get()`.
+#
+# Practical consequence worth expecting: `snakemake -n` before CheckM2 has run
+# shows the DAG only as far as the first checkpoint, then re-expands. That is
+# correct, not a truncated DAG.
+#
+#   snakemake --profile workflow/slurm -s workflow/Snakefile \
+#             --configfile config/run_build.yaml
+#
+#   snakemake -s workflow/Snakefile --configfile config/run_build.yaml -n
+
+import csv
+import hashlib
+import sys
+from pathlib import Path
+
+
+# Every rule's prelude uses `set -o pipefail` and several use brace groups and
+# arrays, none of which POSIX sh guarantees. Snakemake picks bash by default on
+# most systems, but it falls back to `sh` where bash is not the login shell --
+# and the symptom is not a syntax error, it is a bowtie2 failure masked by a
+# successful samtools sort, i.e. a rule that "succeeds" with a truncated BAM.
+shell.executable("/bin/bash")
+
+
+# ---------------------------------------------------------------- config --
+MODE = config.get("mode", "build")
+if MODE not in ("test", "build"):
+    raise WorkflowError(
+        f"mode must be 'build', got {MODE!r}. "
+        f"('query' is not implemented yet.)")
+if MODE == "test":
+    # Checked HERE, before any other config key is read, so a test config
+    # fails with this message rather than a KeyError about some build-only
+    # key it was never expected to have.
+    raise WorkflowError(
+        "mode: test is not supported by this pipeline.\n"
+        "  The stability/saturation curves were computed from "
+        "compare/all_comparisons.parquet,\n"
+        "  and the global all-vs-all was removed along with dereplication.\n"
+        "  Use the previous pipeline for depth sweeps; this one builds panels "
+        "only.")
+
+ROOT       = Path(config.get("root", ".")).resolve()
+SCRIPTS    = ROOT / "scripts"
+GENOME_DIR = Path(config["probiotics_dir"])
+REFERENCE  = Path(config["reference_fasta"])
+STB        = Path(config["reference_stb"])
+CONDA_ENV  = config.get("conda_env", "zipstrain_bifido")
+
+# `compare` may run in a DIFFERENT environment from everything else.
+#
+# The CUDA build of torch is the only thing in this pipeline that can use a
+# GPU, and it is used by the matrix compare rules. ART, bowtie2, samtools and
+# `zipstrain profile` are CPU-only. Keeping the CUDA stack in its own
+# environment means a torch solve can never break simulation, mapping or
+# profiling -- which is not hypothetical: bioconda's zipstrain declares pytorch
+# as a dependency, so touching torch in the main environment removes a package
+# zipstrain needs.
+#
+# Both environments MUST pin the same zipstrain version: profiles written by
+# one are read by the other, and a version skew trips the profiling contract
+# check in `compare` rather than failing cleanly.
+COMPARE_ENV = config.get("compare_conda_env", CONDA_ENV)
+# CheckM2 is its own environment: it pulls DIAMOND and a pinned lightgbm, and
+# has no reason to share a solve with either of the above.
+CHECKM2_ENV = config.get("checkm2_conda_env", "checkm2")
+
+# Some sites need a module loaded before conda is on PATH at all (Alpine's
+# `ml miniforge`). Left unset nothing is emitted, so existing setups are
+# unaffected; set it and every rule's prelude loads it first.
+CONDA_MODULE = config.get("conda_module", "")
+
+
+def as_csv(v, default):
+    """Accept 15, "15,50" or [15, 50] and always yield "15,50".
+
+    Snakemake's --config keeps a comma list as a string, but a YAML list in
+    the config file arrives as an actual list, and str([15, 50]) is
+    "[15, 50]" -- which the simulator would try to parse as a depth.
+    """
+    if v is None:
+        return default
+    if isinstance(v, (list, tuple)):
+        return ",".join(str(x).strip() for x in v)
+    return str(v).strip()
+
+
+ANI_METHOD = config.get("ani_method", "popani")
+MIN_COV    = config.get("min_cov", 5)
+
+# THERE IS NO GLOBAL ALL-VS-ALL IN THIS PIPELINE.
+#
+# The `compare` / `compare_filtered` / `dereplicate` rules were removed along
+# with dereplication itself. They existed only to produce the pair table that
+# clustering consumed; presence calls come from the profiles, not from them.
+# Removing them also removes the 320 GB unscoped matrix store and its
+# node-local-scratch requirement -- the only compare left is per-group and
+# scoped, which is far smaller.
+#
+# The consequence for typing: a query is compared against EVERY included
+# genome in its group, not against a cluster representative standing in for
+# the rest. That removes the systematic near-miss where a query matched a
+# cluster member at popANI 99.9995 but its representative at only 99.9985,
+# because popANI is a distance and distances add:
+#     d(query, rep) <= d(query, member) + d(member, rep)
+# With a 99.999 clustering threshold the second term alone could consume the
+# whole same-strain budget.
+COMPARE_SCRATCH        = bool(config.get("compare_scratch", False))
+COMPARE_SCRATCH_MIN_GB = int(config.get("compare_scratch_min_gb", 16))
+
+# ---- quality control -----------------------------------------------------
+# CheckM2 scores every candidate; qc_preprocess turns that into the tiering
+# and the included/excluded split. Set run_checkm2: false to skip both and
+# supply `genome_list` directly -- which is how an already-scored panel is
+# rebuilt without paying the 12 h CheckM2 job again.
+RUN_QC       = bool(config.get("run_checkm2", True)) and MODE == "build"
+CANDIDATES   = Path(config["candidate_metadata"]) if config.get("candidate_metadata") else None
+CHECKM2_DB   = config.get("checkm2_database")
+CHECKM2_EXT  = config.get("checkm2_extension", ".fna")
+CHECKM2_FORCE = bool(config.get("checkm2_force", True))
+SUBSP_RULES  = config.get("subspecies_rules")
+QC_MIN_LENGTH       = int(config.get("qc_min_length", 1_700_000))
+QC_MAX_LENGTH       = int(config.get("qc_max_length", 3_300_000))
+QC_MIN_COMPLETENESS = float(config.get("qc_min_completeness", 95.0))
+QC_MAX_CONTAMINATION = float(config.get("qc_max_contamination", 5.0))
+
+if RUN_QC:
+    if CANDIDATES is None:
+        raise WorkflowError(
+            "run_checkm2 is on, so the genome list is DERIVED from CheckM2 and "
+            "`candidate_metadata` is required (reviewed_candidates.tsv).\n"
+            "  Set run_checkm2: false and supply genome_list to use a "
+            "pre-scored panel instead.")
+    if not CHECKM2_DB:
+        raise WorkflowError(
+            "run_checkm2 is on but `checkm2_database` is unset. CheckM2 needs "
+            "its DIAMOND database path (--database_path) and fails inside the "
+            "job otherwise, after it has been queued.")
+
+# ---- presence ------------------------------------------------------------
+# Optional: a breadth floor on presence calls. Default 0 (off) and it should
+# stay there -- a ~0.55 floor drops both marginal B. infantis hits, which makes
+# both references single-present and stops the double-mapping rule firing at
+# all. See presence_exclusions.py.
+PRESENCE_MIN_BREADTH = float(config.get("presence_min_breadth", 0.0))
+
+# Metadata tables. The taxonomy one is optional (it only annotates the stats
+# table); the sample one is the genome universe, and under RUN_QC it is produced
+# by the checkpoint rather than configured.
+GTDB_TAXONOMY = config.get("gtdb_taxonomy")
+
+# ---- per-species group stores -------------------------------------------
+# These are the ONLY compare in the pipeline now, and the query-time artifact.
+# Their build-time settings are frozen into each store:
+# _validate_existing_matrix_run (matrix_workflow.py:99-145) compares a later
+# run's min_cov, ani_method and `calculate` against the store's metadata and
+# RAISES on mismatch. A store built with calculate=genome_ani under the block
+# kernel can therefore never answer a query asking for max_identical_stretch,
+# and that is not recoverable without rebuilding every store -- hence
+# anchor/all.
+#
+# Membership is now every INCLUDED genome present on the group's reference,
+# not one representative per cluster. For B. longum that is ~302 members
+# (~45k within-group pairs) instead of ~240.
+SPECIES_KERNEL    = config.get("species_matrix_kernel", "anchor")
+SPECIES_CALCULATE = config.get("species_calculate", "all")
+SPECIES_BACKEND   = config.get("species_matrix_backend", "numpy")
+SPECIES_MEM_GB    = config.get("species_memory_limit_gb", 16)
+SPECIES_MIN_MEMBERS = int(config.get("species_min_members", 2))
+
+# What the assembled database carries in profiles/:
+#   all             -- every included genome (~13 GB on this data)
+#   singletons_only -- only the members of groups with no store. Those groups
+#                      are typed with `--method standard`, which has no store
+#                      to read from and MUST have the profile file.
+#   none            -- nothing. Only safe once it is confirmed that appending
+#                      to a store needs no pre-existing member profile.
+SHIP_PROFILES = str(config.get("ship_profiles", "singletons_only")).lower()
+if SHIP_PROFILES not in ("all", "singletons_only", "none"):
+    raise WorkflowError(
+        f"ship_profiles must be all | singletons_only | none, got "
+        f"{SHIP_PROFILES!r}.")
+
+MATRIX_BACKENDS = ("numpy", "torch", "torch-cpu", "torch-cuda", "torch-mps")
+for label, backend in (("species_matrix_backend", SPECIES_BACKEND),):
+    if backend not in MATRIX_BACKENDS:
+        raise WorkflowError(
+            f"{label} must be one of {MATRIX_BACKENDS}, got {backend!r}. "
+            f"zipstrain rejects an unknown backend, but it does so inside the "
+            f"job -- after simulation, mapping and profiling have already run.")
+
+# Canonical names only. zipstrain also accepts "pairwise"/"gemm" as deprecated
+# aliases, but allowing them here buys nothing and splits every downstream test
+# into two cases -- which is how the version probe below ended up with a hole.
+MATRIX_KERNELS = ("anchor", "block")
+for label, kernel, calc in (("species_matrix_kernel", SPECIES_KERNEL,
+                             SPECIES_CALCULATE),):
+    if kernel not in MATRIX_KERNELS:
+        raise WorkflowError(
+            f"{label} must be one of {MATRIX_KERNELS}, got {kernel!r}. "
+            f"(zipstrain's deprecated aliases 'pairwise' and 'gemm' are "
+            f"deliberately not accepted; use 'anchor'/'block'.)")
+    if kernel == "block" and calc != "genome_ani":
+        raise WorkflowError(
+            f"{label}='block' computes genome-level ANI only; set the matching "
+            f"calculate to \"genome_ani\" (got {calc!r}). The block kernel is a "
+            f"GEMM over per-position allele masks, and matrix multiplication is "
+            f"order-invariant, so max_consecutive_length cannot be recovered "
+            f"from it. IBS and gene ANI need the anchor kernel.")
+
+# `--compare-kernel` is a 1.3.0 option and is emitted for EVERY matrix run,
+# including the anchor kernel -- so the gate is the method, not the kernel.
+# Against 1.2.2 the compare job dies on "no such option", after every upstream
+# job has already run.
+if MODE == "build":
+    import subprocess
+    try:
+        probe = subprocess.run(
+            ["conda", "run", "-n", COMPARE_ENV, "python", "-c",
+             "import zipstrain; print(zipstrain.__version__)"],
+            capture_output=True, text=True)
+    except FileNotFoundError:
+        # No conda on PATH at parse time. That is normal on a login shell that
+        # has not loaded a module yet, and it must not make the workflow
+        # unparseable -- `snakemake -n` is how you check the DAG before you
+        # have an environment at all.
+        probe = None
+        sys.stderr.write(
+            "WARNING: `conda` is not on PATH, so zipstrain's version could not "
+            "be checked. The per-group stores need >= 1.3.0 for "
+            "--compare-kernel and --scope.\n")
+    if probe is not None and probe.returncode != 0:
+        sys.stderr.write(
+            f"WARNING: could not read zipstrain's version in {COMPARE_ENV!r} "
+            f"({probe.stderr.strip()[:120]}); matrix compare needs >= 1.3.0.\n")
+    elif probe is not None:
+        got = probe.stdout.strip()
+        # Tuple-of-ints rather than packaging.version: `packaging` is not
+        # guaranteed in whichever env launched snakemake.
+        def _ver(s):
+            return tuple(int(p) for p in s.split(".")[:3] if p.isdigit())
+        parsed = _ver(got)
+        if not parsed:
+            # UNPARSEABLE IS NOT THE SAME AS TOO OLD. An empty tuple compares
+            # less than (1,3,0), so treating this as a version check would raise
+            # a hard error claiming the version is too old while printing an
+            # empty version -- which is what happens whenever `conda run` exits
+            # 0 but writes nothing useful to stdout (a warning line, a shim, an
+            # env whose zipstrain has no __version__). Warn and continue; the
+            # compare job itself will fail clearly on a genuinely old zipstrain.
+            sys.stderr.write(
+                f"WARNING: could not parse a zipstrain version from "
+                f"{got!r} in {COMPARE_ENV!r}. Matrix compare needs >= 1.3.0 "
+                f"for --compare-kernel and --scope; proceeding unverified.\n")
+        elif parsed < (1, 3, 0):
+            raise WorkflowError(
+                f"matrix compare emits --compare-kernel and --scope, which need "
+                f"zipstrain >= 1.3.0, but {COMPARE_ENV!r} has {got}.\n"
+                f"  conda activate {COMPARE_ENV} && \\\n"
+                f"      pip install --no-deps --upgrade zipstrain==1.3.0")
+
+# A CUDA backend needs an environment that actually HAS a CUDA torch, and
+# nothing infers that from the backend name: COMPARE_ENV comes only from
+# `compare_conda_env`. Left unset, compare runs in the main environment, whose
+# torch is the CPU build bioconda's zipstrain pulls in, and the run dies with
+# "Torch CUDA backend requested but CUDA is not available" -- hours in, at the
+# one step everything else feeds.
+#
+# The test is on the KEY, not on the value, so a single environment that does
+# contain a CUDA torch stays supported: name it explicitly and this passes.
+#
+# THIS PIPELINE IS CPU-ONLY. Every GPU path went with the global all-vs-all:
+# that rule was the one that needed an accelerator (~327k pairs). The per-group
+# stores are small enough for numpy on a CPU node. A CUDA backend is still
+# accepted so a future run can opt back in, but then it must name an
+# environment that really has a CUDA torch.
+_wants_cuda = SPECIES_BACKEND in ("torch-cuda", "torch")
+if _wants_cuda and "compare_conda_env" not in config:
+    raise WorkflowError(
+        f"species_matrix_backend={SPECIES_BACKEND!r} wants CUDA but "
+        f"compare_conda_env is not set, so compare would run in {CONDA_ENV!r} "
+        f"-- the CPU environment.\n"
+        f"  Either set species_matrix_backend: \"numpy\" (this pipeline's "
+        f"default),\n"
+        f"  or name a CUDA environment explicitly:\n"
+        f"      compare_conda_env: \"zipstrain_bifido_gpu\"\n")
+
+# compare_conda_env is STILL REQUIRED on CPU, for a different reason: --scope
+# and --compare-kernel are zipstrain 1.3.0 options, and `zipstrain_bifido` has
+# 1.2.2. The _gpu environment's name says which zipstrain it holds, not which
+# device it uses -- the device comes from --backend, which defaults to numpy
+# here. Profiles stay on CONDA_ENV so query profiles are made exactly the way
+# the shipped ones were.
+if COMPARE_ENV == CONDA_ENV:
+    sys.stderr.write(
+        f"WARNING: compare_conda_env is unset or equals conda_env "
+        f"({CONDA_ENV!r}).\n"
+        f"         The per-group stores emit --compare-kernel and --scope, "
+        f"which need\n"
+        f"         zipstrain >= 1.3.0. If that environment has 1.2.2 they will "
+        f"fail.\n")
+
+if False:           # mode: test is refused at the top of this file
+    NAME    = config["run_name"]
+    BASE    = Path(config.get("runs_dir", ROOT / "runs")) / NAME
+    DEPTHS  = as_csv(config.get("depths"), "15,50")
+    SEEDS   = as_csv(config.get("seeds"), "1,2,3")
+    ERRFREE = bool(config.get("error_free", False))
+    DO_DB      = False
+else:
+    NAME    = config["panel_name"]
+    BASE    = Path(config.get("panel_db_dir", ROOT / "panel_db")) / NAME
+    # One depth, one seed. A panel entry is a catalogue record, not a sample --
+    # there is nothing to replicate and no depth to sweep.
+    DEPTHS  = as_csv(config.get("build_depth"), "50")
+    SEEDS   = as_csv(config.get("build_seed"), "1")
+    # Error-free by default: you know the genome's sequence exactly, so there is
+    # no reason to put sequencer noise into its catalogue entry.
+    ERRFREE = bool(config.get("error_free", True))
+    DO_DB      = bool(config.get("build_database", False))
+
+# build_compare / build_dereplicate are gone. Fail loudly rather than silently
+# ignoring them, so an old config is not reused in the belief that it still
+# dereplicates.
+for _dead in ("build_compare", "build_dereplicate", "compare_method",
+              "matrix_backend", "matrix_kernel", "calculate",
+              "derep_popani", "derep_sweep", "derep_mode",
+              "derep_min_positions", "derep_tier_col",
+              "derep_completeness_col", "derep_contamination_col",
+              "compare_keep_store"):
+    if _dead in config:
+        raise WorkflowError(
+            f"{_dead!r} is set, but this pipeline has no global all-vs-all and "
+            f"no dereplication step.\n"
+            f"  Every included genome goes into its group's store directly, so "
+            f"there is no\n"
+            f"  pair table to cluster and no representative to choose. Remove "
+            f"the key.\n"
+            f"  (The per-group equivalents are species_matrix_kernel, "
+            f"species_calculate and\n"
+            f"   species_matrix_backend.)")
+
+if "," in DEPTHS and MODE == "build":
+    raise WorkflowError(
+        f"build mode takes a single depth, got {DEPTHS!r}. "
+        f"Use mode: test to sweep depths.")
+
+QC       = BASE / "qc"
+FASTQ    = BASE / "fastq"
+SHARDS   = FASTQ / "reads_shards"
+MAPPED   = BASE / "mapped"
+PROFILES = BASE / "profiles"
+# `zipstrain profile` auto-generates four assets into <run-dir>/profiling_assets
+# on its first call. They depend only on the reference and the STB, not on any
+# sample, and building them is the fixed cost of the profiling stage. Built
+# ONCE here, in a run-dir of their own OUTSIDE profiles/, then handed to every
+# per-sample job. Outside, because a run-dir also receives that invocation's own
+# *_profile.parquet, and profile_db finds parquets by walking profiles/ -- a
+# stray one there would be counted as a sample.
+ASSETS_RUN = BASE / "assets"
+ASSETS     = ASSETS_RUN / "profiling_assets"
+COMPARE  = BASE / "compare"
+ANALYSIS = BASE / "analysis"      # mapping stats, exclusions, dereplication
+GROUPS   = BASE / "species_groups"
+DB       = BASE / "database"      # the shippable panel
+RESULTS  = BASE / "results"
+LOGS     = BASE / "logs"
+BENCH    = BASE / "benchmarks"    # per-job resource use, written by Snakemake
+
+INCLUDED_META = QC / "included_genome_meta.tsv"
+CHECKM2_REPORT = QC / "checkm2" / "quality_report.tsv"
+# The post-exclusion universe: included minus (no present reference) minus
+# (unresolvable double mapping). This, not INCLUDED_META, is what dereplication
+# takes as its genome universe.
+TYPING_META = ANALYSIS / "typing_genome_meta.tsv"
+GROUP_INDEX = GROUPS / "species_groups.tsv"
+
+# Where the genome universe comes from. Under RUN_QC it is a checkpoint output;
+# otherwise it is the configured list, as before.
+GENOME_LIST = INCLUDED_META if RUN_QC else Path(config["genome_list"])
+# Representative-selection keys live in the same table that defines the
+# universe, so sample_metadata follows GENOME_LIST unless overridden.
+SAMPLE_METADATA = config.get("sample_metadata") or (
+    str(INCLUDED_META) if RUN_QC else config.get("genome_list"))
+
+
+def activate(env: str, ld_preload: bool = True) -> str:
+    """Shell prelude that enters `env` before a rule's command.
+
+    ld_preload=False omits the LD_LIBRARY_PATH export below. That export exists
+    for the environments that mix conda-forge packages with pip wheels (the
+    zipstrain envs, because CUDA torch has to come from pip), and applying it
+    to an environment that does NOT need it is not free: prepending the env's
+    own lib directory can shadow a system library a conda-native binary was
+    linked against. CheckM2 is exactly that case -- DIAMOND and its model
+    stack come entirely from conda, so the export can only do harm there.
+    """
+    # `set +u` EXPLICITLY, not merely "don't turn -u on".
+    #
+    # SNAKEMAKE PREPENDS ITS OWN `set -euo pipefail; ` to every shell command.
+    # Verified by reading the command it actually ran:
+    #     set -euo pipefail;  set -eo pipefail; command -v conda ...
+    # So writing `set -eo pipefail` here accomplishes nothing for -u: `set -e`
+    # turns options ON and never clears one. -u has to be switched off.
+    #
+    # Why it must be off: conda's shell functions reference unset variables
+    # ($PS1, $_CE_CONDA, $CONDA_SHLVL on a fresh non-interactive shell), so -u
+    # during `conda activate` aborts inside conda's own code with an "unbound
+    # variable" that looks nothing like a conda problem -- and under Slurm the
+    # only thing that propagates is a non-zero exit code, i.e. "Reason:
+    # Unknown". It is switched back on after activation, because the rule
+    # bodies rely on it (compare's ${{SLURM_SCRATCH:-}} guard is written the way
+    # it is precisely because -u is in force there).
+    #
+    # pipefail is likewise ALWAYS on, whatever this prelude says, which is why
+    # every pipeline in this file has to be safe against its consumer exiting
+    # early -- see the -print -quit comments in checkm2 and profile_one.
+    prelude = 'set -eo pipefail; set +u; '
+    if CONDA_MODULE:
+        # `module` is a shell function, not a binary, so it is only available
+        # once the site's init script has been sourced. `ml` exists on Alpine
+        # login and compute nodes alike; the `|| true` keeps a site without it
+        # from failing here rather than at the conda call, where the error says
+        # something useful.
+        prelude += f'ml {CONDA_MODULE} 2>/dev/null || true; '
+    # EVERY shell brace below is DOUBLED. Snakemake runs .format() over the whole
+    # shell string, so a bash brace-group written `|| { echo ...; }` is parsed as
+    # a format field and the workflow dies at parse time with
+    #     NameError: The name ' echo "ERROR' is unknown in this context
+    # That is not a checkm2-specific failure -- it breaks every rule that calls
+    # activate(), which is all of them.
+    hint = (f" after 'ml {CONDA_MODULE}'" if CONDA_MODULE
+            else " and no conda_module is set in the config")
+    prelude += (
+    # `conda info --base` inside a command substitution: if conda is not on
+    # PATH this expands to empty, `source ""` fails, and under `set -e` the rule
+    # aborts with nothing but a non-zero exit code -- which is exactly the
+    # "Reason: Unknown" Slurm then reports. Checked explicitly so the log says
+    # which of the two things actually went wrong.
+    f'command -v conda >/dev/null || {{{{ echo "ERROR: conda not on PATH{hint}" >&2; exit 1; }}}}; '
+    'source "$(conda info --base)/etc/profile.d/conda.sh"; '
+    f'conda activate {env} || {{{{ echo "ERROR: conda activate {env} failed" >&2; exit 1; }}}}; '
+    'set -u; '
+    )
+    if not ld_preload:
+        return prelude
+    return prelude + (
+    # Put the env's own libstdc++ ahead of the system one.
+    #
+    # The env mixes conda-forge packages with pip wheels (torch and the nvidia-*
+    # runtime have to come from pip -- conda-forge ships only a CPU build).
+    # conda-forge binaries carry an RPATH back into the env and find
+    # $CONDA_PREFIX/lib/libstdc++.so.6; pip manylinux wheels carry no such
+    # RPATH and fall through to /lib64/libstdc++.so.6, which on these
+    # RHEL-family nodes stops at GLIBCXX_3.4.25. A wheel built against a newer
+    # toolchain then dies with
+    #     ImportError: /lib64/libstdc++.so.6: version `GLIBCXX_3.4.29' not found
+    # at import -- which is how this first showed up, in the profile rule, on a
+    # compute node, after the env had tested clean on a login node.
+    #
+    # Braces are DOUBLED: Snakemake runs .format() over every shell string, so a
+    # single-braced ${LD_LIBRARY_PATH:-} is read as a format field and fails
+    # with "The name 'LD_LIBRARY_PATH' is unknown in this context". ${{...:-}}
+    # rather than a bare $LD_LIBRARY_PATH because `set -u` is on above, and the
+    # bare form aborts the rule when the variable is unset, which it usually is
+    # under Slurm.
+    'export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${{LD_LIBRARY_PATH:-}}"; '
+    )
+
+
+# No module-level ACTIVATE constant: each rule names its own environment
+# inline, as activate(CONDA_ENV) / activate(COMPARE_ENV) / activate(CHECKM2_ENV),
+# so the environment a rule runs in is visible at the rule rather than three
+# definitions away.
+
+
+# ------------------------------------------------------ the genome universe --
+_ACC_CACHE: dict[tuple, list] = {}
+
+
+def _cache_key(path) -> tuple:
+    """Identity of a file for caching: path PLUS mtime and size.
+
+    Keying on the path alone is wrong across a checkpoint re-run. A checkpoint
+    that re-executes rewrites its output, and a path-keyed cache would keep
+    serving the pre-re-run contents for the rest of the Snakemake process --
+    so the DAG would be expanded over a stale genome or group list while the
+    file on disk said otherwise. Nothing would error; the run would simply
+    process the wrong set. mtime+size makes a rewrite a cache miss.
+    """
+    p = Path(str(path))
+    try:
+        st = p.stat()
+        return (str(p), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(p), None, None)
+
+
+def read_accessions(path) -> list:
+    """Accessions from a one-per-line list or a TSV with assembly_accession.
+
+    Called from input functions (which Snakemake may invoke many times while
+    expanding the DAG) and from params functions, where it reads the
+    checkpoint's output straight off disk -- by the time params are evaluated
+    the file exists, because the aggregating rule depended on it.
+    """
+    ck = _cache_key(path)
+    if ck in _ACC_CACHE:
+        return _ACC_CACHE[ck]
+    key = str(path)
+    p = Path(key)
+    if not p.exists():
+        raise WorkflowError(
+            f"genome list not found: {p}\n"
+            f"  build mode with run_checkm2: true -- this is produced by the "
+            f"qc_preprocess checkpoint and should not be read before it runs\n"
+            f"  build mode with run_checkm2: false -- supply genome_list\n"
+            f"  test mode -- scripts/select_profile_set.py writes one")
+    with open(key, newline="") as fh:
+        head = fh.readline()
+        fh.seek(0)
+        if "\t" in head:                       # a TSV with a header
+            rows = list(csv.DictReader(fh, delimiter="\t"))
+            col = "assembly_accession"
+            if not rows or col not in rows[0]:
+                raise WorkflowError(f"{p} has no '{col}' column")
+            out = [r[col] for r in rows if r[col]]
+        else:                                  # one accession per line
+            out = [l.strip() for l in fh if l.strip() and not l.startswith("#")]
+    if not out:
+        raise WorkflowError(f"{p} lists no genomes")
+    dupes = {a for a in out if out.count(a) > 1}
+    if dupes:
+        raise WorkflowError(f"{p} repeats: {sorted(dupes)[:5]}")
+    _ACC_CACHE[ck] = out
+    return out
+
+
+def genome_list_path(wildcards=None):
+    """The genome list, resolving the checkpoint when QC is on.
+
+    Only safe to call from an input function -- `checkpoints` raises outside
+    one, by design, because the answer does not exist yet.
+    """
+    if RUN_QC:
+        return checkpoints.qc_preprocess.get().output.included
+    return str(GENOME_LIST)
+
+
+def depth_token(depth: float) -> str:
+    # The zero-padding is not cosmetic -- "d05" and "d5" are different files.
+    return f"{int(depth):02d}" if float(depth).is_integer() else str(depth).replace(".", "p")
+
+
+def sample_name(acc: str, seed: int, depth: float) -> str:
+    return f"{acc.replace('.', '_')}__s{seed}__d{depth_token(depth)}"
+
+
+DEPTH_LIST = [float(x) for x in DEPTHS.split(",") if x.strip()]
+SEED_LIST = [int(x) for x in SEEDS.split(",") if x.strip()]
+DEPTH_TOKENS = [depth_token(d) for d in DEPTH_LIST]
+
+
+def restore_version_dot(sane: str) -> str:
+    """GCF_024341745_1 -> GCF_024341745.1
+
+    Only the FINAL underscore is a flattened version dot; the one after GCF/GCA
+    is part of the accession proper. Left alone if the tail is not numeric, so a
+    name that was never flattened passes through unharmed. This is what lets the
+    per-genome rules work from a wildcard alone, with no accession table built
+    at DAG time -- which matters because under QC there is no such table until a
+    job has produced one.
+    """
+    head, sep, tail = sane.rpartition("_")
+    return f"{head}.{tail}" if sep and tail.isdigit() and head else sane
+
+
+# ----------------------------------------------- checkpoint-aware aggregates --
+
+def all_samples(wildcards=None) -> list:
+    accs = read_accessions(genome_list_path(wildcards))
+    return [sample_name(a, s, d)
+            for a in accs for s in SEED_LIST for d in DEPTH_LIST]
+
+
+def agg_shards(wildcards):
+    accs = read_accessions(genome_list_path(wildcards))
+    return expand(str(SHARDS / "{acc_s}.csv"),
+                  acc_s=sorted(a.replace(".", "_") for a in accs))
+
+
+def agg_bams(wildcards):
+    return expand(str(MAPPED / "{sample}.bam"), sample=all_samples(wildcards))
+
+
+def agg_profiles(wildcards):
+    return expand(str(PROFILES / "{sample}" / "{sample}_profile.parquet"),
+                  sample=all_samples(wildcards))
+
+
+def check_sample_names(reads_csv, wildcards=None):
+    """Fail loudly if the derived names and the simulator's disagree.
+
+    Called from merge_reads, which is the FIRST point reads.csv exists --
+    deliberately, because this has to fail before mapping is submitted.
+    Checking it later would catch the mismatch only after every mapping job had
+    already run and failed. Snakemake's own symptom is a MissingInputException
+    naming one FASTQ, which says nothing about why the name was wrong.
+    """
+    with open(reads_csv, newline="") as fh:
+        actual = {r["sample_name"] for r in csv.DictReader(fh)}
+    derived = set(all_samples(wildcards))
+    if actual != derived:
+        only_sim = sorted(actual - derived)[:4]
+        only_dag = sorted(derived - actual)[:4]
+        raise WorkflowError(
+            f"sample names in {reads_csv} do not match the ones the DAG "
+            f"derived.\n  only in reads.csv: {only_sim}\n"
+            f"  only in the DAG   : {only_dag}\n"
+            f"sample_name() in the Snakefile and in 02c_simulate_sweep.py have "
+            f"drifted; make them agree.")
+
+
+# ----------------------------------------------------- bowtie2 / samtools --
+# The index is keyed to the REFERENCE, not to a run, so by default it lives
+# beside the reference and is built once ever rather than once per run.
+# `zipstrain map` put it under each output dir, which rebuilt the whole index
+# every time. Point bowtie2_index_dir somewhere writable if the reference's
+# directory is not.
+BT2_DIR    = Path(config.get("bowtie2_index_dir", REFERENCE.parent / "bt2"))
+BT2_PREFIX = BT2_DIR / REFERENCE.name
+BT2_EXT    = (".1.bt2", ".2.bt2", ".3.bt2", ".4.bt2", ".rev.1.bt2", ".rev.2.bt2")
+
+BT2_THREADS   = int(config.get("bowtie2_threads", 8))
+BT2_EXTRA     = config.get("bowtie2_extra", "")
+SORT_THREADS  = int(config.get("samtools_sort_threads", 4))
+SORT_MEM      = config.get("samtools_sort_mem", "768M")
+VIEW_FLAGS    = config.get("samtools_view_flags", "-F 4")
+
+
+def final_outputs():
+    if MODE == "build":
+        out = [PROFILES / "profiles.csv", BASE / "manifest.tsv"]
+        if RUN_QC:
+            out.append(INCLUDED_META)
+        # The presence rules are the end of the analysis chain now that
+        # dereplication is gone. double_mapping_report.tsv is named explicitly
+        # because it is EVIDENCE about the panel -- which genomes were dropped
+        # as unresolvable and which double mappings were kept as signatures --
+        # and should never be skipped as "not required by anything".
+        out += [ANALYSIS / "presence_exclusions.tsv",
+                ANALYSIS / "double_mapping_report.tsv"]
+        if DO_DB:
+            out.append(DB / "manifest.tsv")
+        return out
+    return [RESULTS / "stability_pairs.tsv",
+            RESULTS / "stability_coverage_vector.tsv",
+            RESULTS / "stability_metric_vector.tsv",
+            RESULTS / "stability_breadth_ceiling.tsv",
+            RESULTS / "stability_breadth_by_depth.tsv"]
+
+
+# {sample} and {acc_s} are accessions and must never span a directory.
+# reads_shards/ lives UNDER fastq/, so an unconstrained {sample} could in
+# principle match a path with a slash in it and resolve to the wrong file.
+# {group} is a sanitised reference accession, same character set.
+wildcard_constraints:
+    sample = r"[A-Za-z0-9._\-]+",
+    acc_s  = r"[A-Za-z0-9._\-]+",
+    group  = r"[A-Za-z0-9._\-]+",
+
+
+# Trivial rules: a CSV write, a find, a checksum, a pandas pass over a table
+# of a few hundred rows. Submitting each to Slurm costs queue latency measured
+# in minutes to do a second of work, and they sit on the critical path between
+# the expensive stages. qc_preprocess is local too -- it is a merge and a few
+# vectorised comparisons over ~800 rows; CheckM2 itself is the expensive part
+# and is NOT local.
+#
+# DELIBERATELY NOT LOCAL, though they are cheap in CPU terms:
+#   genome_stats_long  opens ~800 parquet files on GPFS
+#   database           copies several GB of profiles
+# Running any of those on a login node is antisocial at best and OOM-killed by
+# the node's cgroup at worst. They are ordinary Slurm jobs with real memory.
+localrules: all, merge_reads, samples_table, profile_db, manifest, \
+            qc_preprocess, presence_exclusions, species_groups
+
+
+rule all:
+    input:
+        final_outputs(),
+
+
+# ============================================================ 1. quality QC ==
+
+rule checkm2:
+    """Score every candidate genome. One job over the whole directory.
+
+    MEASURED by Barry at 32 GB / 16 cores / well under 12 h for ~820
+    Bifidobacterium genomes, which is what the resources in workflow/slurm are
+    set from. Scattering it per genome would be wrong: CheckM2 loads a DIAMOND
+    database and a lightgbm model once and amortises both across the input, so
+    820 one-genome jobs would pay that setup 820 times.
+
+    --force because CheckM2 refuses to write into an existing output directory,
+    which would make every re-run fail on a directory the previous attempt
+    created. Snakemake already decides whether this rule needs to run.
+    """
+    input:
+        genomes  = GENOME_DIR,
+        database = CHECKM2_DB if CHECKM2_DB else [],
+    output:
+        report = CHECKM2_REPORT,
+    params:
+        outdir = lambda w, output: str(Path(output.report).parent),
+        ext    = CHECKM2_EXT,
+        db     = CHECKM2_DB or "",
+        force  = "--force" if CHECKM2_FORCE else "",
+    threads: int(config.get("checkm2_threads", 16))
+    benchmark:
+        str(BENCH / "checkm2.tsv"),
+    log:
+        str(LOGS / "checkm2.log"),
+    shell:
+        # ld_preload=False: see activate(). CheckM2's stack is conda-native, so
+        # the LD_LIBRARY_PATH export can only shadow something.
+        activate(CHECKM2_ENV, ld_preload=False) + r"""
+        mkdir -p $(dirname {log}) $(dirname {params.outdir})
+        # Fail here, with the pattern named, rather than letting CheckM2 report
+        # an empty input set as a successful run over nothing.
+        #
+        # `-print -quit`, NEVER `| head -n 1`. With `head` the pipeline is
+        #     find ... | head -n 1 | wc -l
+        # and head exits after one line, so find takes SIGPIPE while still
+        # writing the remaining names. `set -o pipefail` then makes the pipeline
+        # status 141, and because this sits in a command substitution `set -e`
+        # aborts the rule RIGHT HERE, silently -- no message, no {log} (the
+        # redirect is on the checkm2 line below), no output directory, and Slurm
+        # reporting only "Reason: Unknown".
+        #
+        # It is load-dependent, which is what makes it vicious: with two input
+        # files find finishes before head closes the pipe and everything works.
+        # It needs a few hundred files to fire, i.e. only ever in the real run.
+        # `-quit` makes find stop itself after the first match, so there is no
+        # second writer and no pipe at all.
+        first=$(find {input.genomes} -maxdepth 1 -name "*{params.ext}" -print -quit)
+        if [ -z "$first" ]; then
+            echo "ERROR: no *{params.ext} files in {input.genomes}" >&2
+            echo "       CheckM2 cannot read gzipped FASTA; if the genomes are" >&2
+            echo "       .fna.gz they must be decompressed, or set" >&2
+            echo "       checkm2_extension to what is actually there." >&2
+            exit 1
+        fi
+        # PYTHONUNBUFFERED: Python block-buffers stderr when it is redirected to
+        # a file, so a process killed by the OOM killer or by Slurm loses
+        # everything still in the buffer and leaves {log} at ZERO BYTES -- which
+        # reads as "CheckM2 said nothing" when in fact it said plenty and was
+        # then shot. Unbuffered output costs nothing here and makes a kill
+        # diagnosable.
+        export PYTHONUNBUFFERED=1
+
+        # CheckM2 keeps a SECOND log of its own, inside --output-directory
+        # (bin/checkm2 installs a FileHandler there after argument handling).
+        # That one is flushed per record, so it survives a kill. Surface it on
+        # failure, because it is the only log that will have content.
+        rc=0
+        checkm2 predict \
+            --threads {threads} \
+            --input {input.genomes} \
+            --output-directory {params.outdir} \
+            --database_path {params.db} \
+            -x {params.ext} {params.force} > {log} 2>&1 || rc=$?
+        INNER="{params.outdir}/checkm2.log"
+        if [ "$rc" -ne 0 ]; then
+            echo "ERROR: checkm2 predict exited $rc" >&2
+            if [ "$rc" -ge 128 ]; then
+                echo "       exit >= 128 means it was KILLED by signal $((rc - 128))." >&2
+                echo "       137 = SIGKILL: almost always the OOM killer or Slurm." >&2
+                echo "       Check:  sacct -j \$SLURM_JOB_ID --format=State,ExitCode,MaxRSS,ReqMem" >&2
+            fi
+            if [ -s "$INNER" ]; then
+                echo "--- tail of CheckM2's own log ($INNER) ---" >&2
+                tail -n 40 "$INNER" >&2
+            else
+                echo "       CheckM2's own log $INNER is empty or absent, so it died" >&2
+                echo "       before logging started -- look at the Slurm job log." >&2
+            fi
+            exit "$rc"
+        fi
+        [ -s {output.report} ] || {{
+            echo "ERROR: CheckM2 exited 0 but produced no quality_report.tsv" >&2
+            [ -s "$INNER" ] && tail -n 40 "$INNER" >&2
+            exit 1; }}
+        """
+
+
+checkpoint qc_preprocess:
+    """CHECKPOINT -- tier the candidates and fix the genome universe.
+
+    A checkpoint rather than a plain rule because its output DEFINES the sample
+    list that simulate, bowtie2_map and profile_one are scattered over, and
+    Snakemake expands those from path strings before any job runs. Nothing
+    downstream can be enumerated until this has executed.
+
+    Replaces checkm2_out_format_drep.py + preprocess_drep.py. The important
+    behavioural change is that NO FASTA IS MOVED: the original relocated every
+    rejected genome out of the input directory, which made a second run fail on
+    the files it had already moved and destroyed the ability to re-tier at a
+    different cut. Exclusion is a row in excluded_genome_meta.tsv, and the
+    genome list derived from the included table is what the DAG honours.
+    """
+    input:
+        candidates = CANDIDATES if CANDIDATES else [],
+        checkm2    = CHECKM2_REPORT,
+        rules      = SUBSP_RULES if SUBSP_RULES else [],
+    output:
+        included = INCLUDED_META,
+        excluded = QC / "excluded_genome_meta.tsv",
+        summary  = QC / "qc_summary.tsv",
+    params:
+        outdir   = QC,
+        scripts  = SCRIPTS,
+        rulesarg = (f"--subspecies-rules {SUBSP_RULES}" if SUBSP_RULES else ""),
+        bounds   = (f"--min-length {QC_MIN_LENGTH} --max-length {QC_MAX_LENGTH} "
+                    f"--min-completeness {QC_MIN_COMPLETENESS} "
+                    f"--max-contamination {QC_MAX_CONTAMINATION}"),
+    benchmark:
+        str(BENCH / "qc_preprocess.tsv"),
+    log:
+        str(LOGS / "qc_preprocess.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p $(dirname {log}) {params.outdir}
+        python3 -I {params.scripts}/qc_preprocess.py \
+            --candidates {input.candidates} \
+            --checkm2    {input.checkm2} \
+            --out-dir    {params.outdir} \
+            {params.rulesarg} \
+            {params.bounds} 2>&1 | tee {log}
+        """
+
+
+# ====================================================== 2. reads -> profiles ==
+
+rule simulate:
+    """Simulate the whole depth ladder for one genome, all seeds.
+
+    The FASTQs are declared outputs, not side effects. They used to be
+    undeclared because `zipstrain map` took only reads.csv and found the files
+    itself; now that bowtie2_map consumes one pair per job, Snakemake has to
+    know which rule produces them or it reports MissingInputException for every
+    sample.
+
+    Declaring them also makes the depth ladder a tracked dependency: adding a
+    rung to `depths` makes these outputs missing, so the genome is re-simulated
+    instead of Snakemake calling the shard CSV up to date. 02c agrees -- its
+    resume marker hashes the depth list, so a new ladder is a new marker and it
+    redoes the work rather than skipping it.
+
+    `genomes` is an input even though the shell does not read it: it makes the
+    dependency on the genome universe real rather than incidental, so this
+    cannot be scheduled before qc_preprocess has decided which genomes exist.
+    """
+    input:
+        genomes = lambda w: genome_list_path(w),
+    output:
+        shard = SHARDS / "{acc_s}.csv",
+        r1 = expand(str(FASTQ / "{{acc_s}}__s{seed}__d{dt}_1.fq.gz"),
+                    seed=SEED_LIST, dt=DEPTH_TOKENS),
+        r2 = expand(str(FASTQ / "{{acc_s}}__s{seed}__d{dt}_2.fq.gz"),
+                    seed=SEED_LIST, dt=DEPTH_TOKENS),
+    params:
+        # Derived from the wildcard, not looked up in a table: under QC there is
+        # no accession table at DAG time, and flatten/restore is bijective for
+        # NCBI accessions.
+        acc     = lambda w: restore_version_dot(w.acc_s),
+        gdir    = GENOME_DIR,
+        out     = FASTQ,
+        depths  = DEPTHS,
+        seeds   = SEEDS,
+        errfree = "--error-free" if ERRFREE else "",
+        scripts = SCRIPTS,
+    threads: 8          # ART is single-threaded; these drive the ladder's pigz
+    benchmark:
+        str(BENCH / "simulate" / "{acc_s}.tsv"),
+    log:
+        str(LOGS / "simulate_{acc_s}.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p {params.out} $(dirname {output.shard}) $(dirname {log})
+        shopt -s nullglob
+        HITS=({params.gdir}/{params.acc}*.fna {params.gdir}/{params.acc}*.fna.gz)
+        shopt -u nullglob
+        if [ ${{#HITS[@]}} -ne 1 ]; then
+            echo "ERROR: '{params.acc}' matched ${{#HITS[@]}} files in {params.gdir}" >&2
+            printf '  %s\n' "${{HITS[@]##*/}}" >&2
+            exit 1
+        fi
+        python3 -I {params.scripts}/02c_simulate_sweep.py \
+            --genome    "${{HITS[0]}}" \
+            --outdir    {params.out} \
+            --reads-csv {output.shard} \
+            --depths    {params.depths} \
+            --seeds     {params.seeds} \
+            {params.errfree} > {log} 2>&1
+        """
+
+
+rule merge_reads:
+    input:
+        shards = agg_shards,
+    output:
+        merged = FASTQ / "reads.csv",
+    benchmark:
+        str(BENCH / "merge_reads.tsv"),
+    run:
+        seen, rows = set(), []
+        for s in input.shards:
+            with open(s, newline="") as fh:
+                for r in csv.DictReader(fh):
+                    if r["sample_name"] in seen:
+                        raise WorkflowError(
+                            f"duplicate sample name {r['sample_name']} in {s}")
+                    seen.add(r["sample_name"])
+                    for k in ("reads1", "reads2"):
+                        p = Path(r[k])
+                        if not p.is_file() or p.stat().st_size == 0:
+                            raise WorkflowError(f"missing or empty: {r[k]}")
+                    rows.append(r)
+        Path(output.merged).parent.mkdir(parents=True, exist_ok=True)
+        with open(output.merged, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=["sample_name", "reads1", "reads2"])
+            w.writeheader()
+            w.writerows(sorted(rows, key=lambda r: r["sample_name"]))
+        # Before anything is mapped: the DAG scattered bowtie2_map over names it
+        # derived, and this is the first moment they can be checked against the
+        # names the simulator actually produced.
+        check_sample_names(output.merged)
+        print(f"{len(rows)} samples from {len(input.shards)} genomes")
+
+
+rule bowtie2_index:
+    """Build the Bowtie2 index once, for the reference, not for the run.
+
+    Lives beside the reference by default (see BT2_DIR) so every run against
+    the same database reuses it. `zipstrain map` kept the index under each
+    --output-dir and so rebuilt it on every run; that was the only reason
+    mapping had to be one big job.
+
+    NOTE on .bt2 vs .bt2l: bowtie2-build switches to the large-index format
+    above ~4 Gbp of reference. The 151-rep Bifidobacterium database is ~336 Mb,
+    comfortably below that, so the small format is correct here. A reference
+    past 4 Gbp would produce .bt2l files and Snakemake would report these
+    outputs as missing -- change BT2_EXT if that ever happens.
+    """
+    input:
+        reference = REFERENCE,
+    output:
+        idx = multiext(str(BT2_PREFIX), *BT2_EXT),
+    params:
+        prefix = BT2_PREFIX,
+    threads: int(config.get("bowtie2_build_threads", 16))
+    benchmark:
+        str(BENCH / "bowtie2_index.tsv"),
+    log:
+        str(LOGS / "bowtie2_index.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p $(dirname {log}) $(dirname {params.prefix})
+        bowtie2-build --threads {threads} \
+            {input.reference} {params.prefix} > {log} 2>&1
+        """
+
+
+rule bowtie2_map:
+    """Map ONE sample. Scattered by Snakemake, one Slurm job per sample.
+
+    This replaces `zipstrain map`, whose own loop was serial. The samples share
+    nothing but the read-only index, so the loop belongs to the scheduler
+    rather than to a Python for-statement. The pipeline below reproduces what
+    zipstrain's map_sample runs, with two parameters split apart that it
+    conflated:
+
+      * samtools sort gets its own thread count. zipstrain passed the same
+        number to `bowtie2 --threads` and `samtools sort -@`, so one sample
+        could demand ~2x its allocation. Sort is mostly blocked on bowtie2's
+        output, so it rarely needs as many.
+      * sort gets an explicit -m. Without it samtools uses 768M per thread and
+        the job's true memory ceiling is invisible in the rule.
+
+    -F 4 (drop unmapped) and coordinate sort are NOT tunable here: zipstrain
+    profile expects a sorted, indexed BAM of mapped reads, and changing either
+    would produce profiles that look fine and are wrong.
+    """
+    input:
+        r1    = FASTQ / "{sample}_1.fq.gz",
+        r2    = FASTQ / "{sample}_2.fq.gz",
+        idx   = multiext(str(BT2_PREFIX), *BT2_EXT),
+        # Not read by the shell below. It is an ordering gate: merge_reads
+        # checks every FASTQ is present and non-empty and verifies the sample
+        # names, so one cheap local job fails before every mapping job is
+        # submitted against bad input. The cost is that mapping cannot overlap
+        # simulation; merge_reads is a localrule, so that is seconds.
+        reads = FASTQ / "reads.csv",
+    output:
+        bam = MAPPED / "{sample}.bam",
+        bai = MAPPED / "{sample}.bam.bai",
+    params:
+        prefix       = BT2_PREFIX,
+        extra        = BT2_EXTRA,
+        view_flags   = VIEW_FLAGS,
+        sort_threads = SORT_THREADS,
+        sort_mem     = SORT_MEM,
+    threads: BT2_THREADS
+    benchmark:
+        str(BENCH / "bowtie2_map" / "{sample}.tsv"),
+    log:
+        str(LOGS / "bowtie2" / "{sample}.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p $(dirname {log}) $(dirname {output.bam})
+        # pipefail matters: without it a bowtie2 failure is masked by a
+        # successful samtools sort and the rule "succeeds" with a truncated
+        # BAM. activate() sets it; this comment is here so it stays set.
+        # Brace the whole pipeline so samtools' stderr lands in the log too.
+        # Redirecting only bowtie2 (2> {log}) sent view/sort/index errors to
+        # the Slurm job file instead, splitting one failure across two places.
+        {{
+          bowtie2 -x {params.prefix} \
+              -1 {input.r1} -2 {input.r2} \
+              {params.extra} --threads {threads} \
+            | samtools view -bS {params.view_flags} - \
+            | samtools sort -@ {params.sort_threads} -m {params.sort_mem} \
+                  -o {output.bam} -
+          samtools index {output.bam}
+        }} 2> {log}
+        """
+
+
+rule samples_table:
+    """Gather the per-sample BAMs into the table `zipstrain profile` reads.
+
+    Same two columns `zipstrain map` wrote, so the profile stage cannot tell
+    the difference.
+    """
+    input:
+        bams  = agg_bams,
+        reads = FASTQ / "reads.csv",
+    output:
+        samples = MAPPED / "samples.txt",
+    benchmark:
+        str(BENCH / "samples_table.tsv"),
+    run:
+        # Derive each path from its sample name rather than zipping the sample
+        # list against input.bams. expand() happens to preserve order today,
+        # but a silent mis-pairing here would label every profile with the
+        # wrong sample and nothing downstream would notice.
+        names = all_samples()
+        Path(output.samples).parent.mkdir(parents=True, exist_ok=True)
+        with open(output.samples, "w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["sample_name", "bamfile"])
+            for name in names:
+                w.writerow([name, str((Path(MAPPED) / f"{name}.bam").resolve())])
+        print(f"{len(names)} BAMs -> {output.samples}")
+
+
+rule profile_assets:
+    """Build the shared profiling assets once, before anything is scattered.
+
+    WHY THIS RULE EXISTS -- two reasons, and the second is a correctness one.
+
+    1. Cost. MEASURED on the 16-genome build: 252.6 s, of which ~183 s is the
+       one sample it profiles, so asset generation -- bed, genome lengths, null
+       model over the 336 Mb reference -- is about 70 s. Small, but it is pure
+       duplication if every one of hundreds of jobs repeats it.
+
+    2. Races. zipstrain writes <reference>.fai and the assets lazily on first
+       use. Several hundred concurrent `zipstrain profile` processes would
+       create them at the same time and corrupt each other -- profile.py says
+       as much where it builds the index. Materialising both before any
+       per-sample job starts removes the race rather than hoping it is benign.
+
+    zipstrain has no assets-only mode, so this profiles ONE sample to force
+    their creation. That sample's parquet lands in assets/, outside profiles/,
+    where profile_db will not count it.
+    """
+    input:
+        samples   = MAPPED / "samples.txt",
+        reference = REFERENCE,
+        stb       = STB,
+    output:
+        bed      = ASSETS / "genomes_bed_file.bed",
+        lengths  = ASSETS / "genome_lengths.parquet",
+        null     = ASSETS / "null_model.parquet",
+        contract = ASSETS / "profiling_contract.json",
+        # Beside the reference, not in the run: samtools puts it there and
+        # every later job expects to find it. Declared so Snakemake enforces
+        # "this exists before any profile_one starts".
+        fai      = str(REFERENCE) + ".fai",
+    params:
+        rundir = ASSETS_RUN,
+    threads: int(config.get("profile_threads", 8))
+    benchmark:
+        str(BENCH / "profile_assets.tsv"),
+    log:
+        str(LOGS / "profile_assets.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p $(dirname {log}) {params.rundir}
+        samtools faidx {input.reference}
+        # One sample: the header plus the first data row. Same comma format
+        # samples_table writes -- zipstrain accepts it despite --input-table
+        # being documented as TSV, and this is the format already in use.
+        head -n 2 {input.samples} > {params.rundir}/one_sample.csv
+        zipstrain profile \
+            --input-table     {params.rundir}/one_sample.csv \
+            --reference-fasta {input.reference} \
+            --stb-file        {input.stb} \
+            --run-dir         {params.rundir} > {log} 2>&1
+        for f in {output.bed} {output.lengths} {output.null} {output.contract}; do
+            [ -s "$f" ] || {{ echo "ERROR: asset not produced: $f (see {log})" >&2; exit 1; }}
+        done
+        """
+
+
+rule profile_one:
+    """Profile ONE sample, reusing the pre-built assets.
+
+    Scattered because the monolithic rule was the whole wall time of a build.
+    MEASURED at 183 s median per sample (325 s max) on the 16-genome build, so
+    as one serial job 809 samples would be ~41 h; scattered at jobs:100 it is
+    ~25 min.
+
+    Every asset is passed explicitly. Omit any one and zipstrain regenerates it
+    into this sample's own run-dir -- correct, but it would re-pay the fixed
+    cost per sample and defeat the point.
+    """
+    input:
+        bam      = MAPPED / "{sample}.bam",
+        bed      = ASSETS / "genomes_bed_file.bed",
+        lengths  = ASSETS / "genome_lengths.parquet",
+        null     = ASSETS / "null_model.parquet",
+        contract = ASSETS / "profiling_contract.json",
+        fai      = str(REFERENCE) + ".fai",
+        reference = REFERENCE,
+        stb       = STB,
+    output:
+        parquet = PROFILES / "{sample}" / "{sample}_profile.parquet",
+    params:
+        rundir = lambda w: PROFILES / w.sample,
+    threads: int(config.get("profile_threads", 8))
+    benchmark:
+        str(BENCH / "profile_one" / "{sample}.tsv"),
+    log:
+        str(LOGS / "profile_one" / "{sample}.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p $(dirname {log}) {params.rundir}
+        printf 'sample_name,bamfile\n%s,%s\n' "{wildcards.sample}" "$(readlink -f {input.bam})" \
+            > {params.rundir}/sample.csv
+        zipstrain profile \
+            --input-table        {params.rundir}/sample.csv \
+            --reference-fasta    {input.reference} \
+            --stb-file           {input.stb} \
+            --bed-file           {input.bed} \
+            --genome-length-file {input.lengths} \
+            --null-model         {input.null} \
+            --profiling-contract {input.contract} \
+            --run-dir            {params.rundir} > {log} 2>&1
+        # zipstrain writes into a BATCH subdirectory of the run-dir
+        # (task_manager.py: batch_dir = run_dir / batch_id, e.g. batch_0), not
+        # into the run-dir itself. The old monolithic rule never noticed
+        # because it located profiles with a recursive `find`, and profile_db
+        # still does. Here the path is a declared output, so it has to be
+        # exact -- and hardcoding batch_0 would couple this rule to an internal
+        # naming detail. Find it, then move it to the declared path.
+        # -print -quit, not `| head -n 1`: head exits after one line and find
+        # takes SIGPIPE, which under `set -o pipefail` aborts this rule silently
+        # from inside the command substitution. Latent here rather than fatal,
+        # because a single sample's run-dir holds few files -- but it is the same
+        # defect that stopped the checkm2 rule dead, so it goes too.
+        found=$(find {params.rundir} -name '{wildcards.sample}_profile.parquet' \
+                     -not -path '*profiling_assets*' -print -quit)
+        if [ -z "$found" ]; then
+            echo "ERROR: zipstrain produced no profile for {wildcards.sample}" >&2
+            echo "       (it may still have exited 0 -- see {log})" >&2
+            exit 1
+        fi
+        [ "$found" = "{output.parquet}" ] || mv "$found" {output.parquet}
+        [ -s {output.parquet} ] || {{
+            echo "ERROR: empty profile for {wildcards.sample} (see {log})" >&2; exit 1; }}
+        """
+
+
+rule profile_db:
+    """The profile table. In build mode this IS the first deliverable."""
+    input:
+        # Every per-sample parquet by name, not a marker: Snakemake then knows
+        # a missing or stale one must be rebuilt, and the rule cannot run on a
+        # partial set the way a single marker file allowed.
+        parquets = agg_profiles,
+    output:
+        db = PROFILES / "profiles.csv",
+    params:
+        profiles = PROFILES,
+    benchmark:
+        str(BENCH / "profile_db.tsv"),
+    shell:
+        # set -euo pipefail, NOT inherited: this rule has no activate() (it
+        # needs no conda env) and Snakemake does not set it by default. Without
+        # it a `find` that matches nothing still writes a header-only CSV and
+        # the rule SUCCEEDS -- compare then runs on an empty database and fails
+        # somewhere much less obvious.
+        r"""
+        set -euo pipefail
+        {{
+          echo "profile_name,profile_location"
+          find {params.profiles} -name '*_profile.parquet' \
+               -not -path '*profiling_assets*' | sort \
+          | while read -r p; do
+              printf '%s,%s\n' "$(basename "$p" _profile.parquet)" "$(readlink -f "$p")"
+            done
+        }} > {output.db}
+        n=$(( $(wc -l < {output.db}) - 1 ))
+        if [ "$n" -eq 0 ]; then
+            echo "ERROR: no *_profile.parquet under {params.profiles}" >&2
+            exit 1
+        fi
+        echo "$n profiles -> {output.db}"
+        """
+
+
+rule manifest:
+    """Record what this panel database was built from.
+
+    A profile built against one reference cannot be compared against another,
+    and nothing in the parquet files records which one was used. The checksum
+    is of the STB rather than the FASTA: it is small, and it changes whenever
+    the set of reference genomes changes, which is the thing that matters.
+    """
+    input:
+        db        = PROFILES / "profiles.csv",
+        reference = REFERENCE,
+        stb       = STB,
+        genomes   = lambda w: genome_list_path(w),
+    output:
+        manifest = BASE / "manifest.tsv",
+    benchmark:
+        str(BENCH / "manifest.tsv"),
+    run:
+        import datetime
+        h = hashlib.sha256(Path(input.stb).read_bytes()).hexdigest()[:16]
+        n = sum(1 for _ in open(input.db)) - 1
+        nref = sum(1 for _ in open(input.stb))
+        accs = read_accessions(input.genomes)
+        fields = [
+            ("panel_name",       NAME),
+            ("built_utc",        datetime.datetime.now(
+                                     datetime.timezone.utc).isoformat(timespec="seconds")),
+            ("mode",             MODE),
+            ("n_genomes",        len(accs)),
+            ("n_profiles",       n),
+            ("genome_list",      str(input.genomes)),
+            ("checkm2_applied",  str(RUN_QC).lower()),
+            ("reference_fasta",  str(Path(input.reference).resolve())),
+            ("reference_stb",    str(Path(input.stb).resolve())),
+            ("reference_stb_sha256_16", h),
+            ("reference_scaffolds", nref),
+            ("depth",            DEPTHS),
+            ("seed",             SEEDS),
+            ("error_free",       str(ERRFREE).lower()),
+            ("zipstrain_min_cov", MIN_COV),
+            ("ani_method",       ANI_METHOD),
+        ]
+        Path(output.manifest).parent.mkdir(parents=True, exist_ok=True)
+        with open(output.manifest, "w") as fh:
+            fh.write("key\tvalue\n")
+            for k, v in fields:
+                fh.write(f"{k}\t{v}\n")
+        print(f"manifest -> {output.manifest}")
+        for k, v in fields:
+            print(f"  {k:26s} {v}")
+
+
+# ================================================ 3. mapping stats and rules ==
+
+rule genome_stats_long:
+    """Gather every per-sample genome_stats table into one long table.
+
+    zipstrain writes <sample>_genome_stats.parquet beside the profile parquet
+    inside a batch subdirectory, and profile_one moves only the profile to its
+    declared output -- so the stats files are still wherever zipstrain left
+    them, which is why the collector discovers them by rglob.
+    """
+    input:
+        db   = PROFILES / "profiles.csv",
+        meta = SAMPLE_METADATA if SAMPLE_METADATA else [],
+    output:
+        parquet = ANALYSIS / "genome_stats_long.parquet",
+        tsv     = ANALYSIS / "genome_stats_long.tsv",
+    params:
+        profiles = PROFILES,
+        scripts  = SCRIPTS,
+        stem     = lambda w, output: str(Path(output.parquet).with_suffix("")),
+        taxarg   = (f"--gtdb-taxonomy {GTDB_TAXONOMY}" if GTDB_TAXONOMY else ""),
+        metaarg  = (f"--sample-metadata {SAMPLE_METADATA}" if SAMPLE_METADATA else ""),
+    threads: 8
+    benchmark:
+        str(BENCH / "genome_stats_long.tsv"),
+    log:
+        str(LOGS / "genome_stats_long.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p $(dirname {log}) $(dirname {output.parquet})
+        python3 -I {params.scripts}/collect_genome_stats.py \
+            --profiles-dir {params.profiles} \
+            --out          {params.stem} \
+            --jobs         {threads} \
+            {params.taxarg} \
+            {params.metaarg} 2>&1 | tee {log}
+        """
+
+
+rule presence_exclusions:
+    """Apply the presence rules and fix the typing universe.
+
+    Two exclusions, both on the RAW presence calls:
+      A. no present reference at all -- undetectable by this panel (9 genomes
+         on the 809-genome build, all species with no GTDB representative).
+      B. unresolvable double mapping -- every present reference is ALSO the
+         sole reference of some other probiotic, so the combination is
+         indistinguishable from a mixture of those products. On this data only
+         B. longum + B. infantis qualifies, excluding 2 genomes.
+
+    Note what rule B does NOT do: it keeps B. animalis_B, sp959028125,
+    sp959020145 and pseudolongum_C, because no single probiotic maps to any of
+    them. Those references are therefore positive markers for their groups, and
+    deleting them from GTDB -- the earlier plan -- would have removed the thing
+    that makes those groups identifiable. GTDB is left untouched and only
+    probiotic genomes are excluded, which is also why no re-mapping is needed:
+    competitive mapping is per-sample, so dropping one sample changes nothing
+    about any other.
+    """
+    input:
+        stats = ANALYSIS / "genome_stats_long.parquet",
+        meta  = SAMPLE_METADATA if SAMPLE_METADATA else [],
+    output:
+        present     = ANALYSIS / "genome_stats_present.parquet",
+        present_tsv = ANALYSIS / "genome_stats_present.tsv",
+        doubles     = ANALYSIS / "double_mapping_report.tsv",
+        exclusions  = ANALYSIS / "presence_exclusions.tsv",
+        typing      = TYPING_META,
+    params:
+        outdir  = ANALYSIS,
+        scripts = SCRIPTS,
+        brdarg  = (f"--min-breadth {PRESENCE_MIN_BREADTH}"
+                   if PRESENCE_MIN_BREADTH > 0 else ""),
+    benchmark:
+        str(BENCH / "presence_exclusions.tsv"),
+    log:
+        str(LOGS / "presence_exclusions.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p $(dirname {log}) {params.outdir}
+        python3 -I {params.scripts}/presence_exclusions.py \
+            --stats-long      {input.stats} \
+            --sample-metadata {input.meta} \
+            --out-dir         {params.outdir} \
+            {params.brdarg} 2>&1 | tee {log}
+        """
+
+
+# =============================================== 5. per-species group stores ==
+
+checkpoint species_groups:
+    """CHECKPOINT -- assign every included genome to its GTDB reference groups.
+
+    A checkpoint because species_store is scattered over the group set, and
+    that set is a function of which references the genomes turned out to be
+    present in. It cannot be enumerated until the presence rules have run.
+
+    One group per GTDB reference, holding EVERY included genome that reference
+    is present in -- not one representative per cluster. A genome with two
+    present references is in both groups, deliberately: a query that
+    double-maps the same way is compared against both and the answers are
+    unioned.
+
+    The universe is TYPING_META: included by CheckM2, minus the genomes with
+    no presence hit and the unresolvable double mappings. There is no
+    representatives.tsv any more, because there is no dereplication.
+    """
+    input:
+        universe = TYPING_META,
+        present  = ANALYSIS / "genome_stats_present.parquet",
+        db       = PROFILES / "profiles.csv",
+    output:
+        index = GROUP_INDEX,
+        dirs  = directory(GROUPS / "groups"),
+    params:
+        outdir  = GROUPS,
+        scripts = SCRIPTS,
+        minmem  = SPECIES_MIN_MEMBERS,
+    benchmark:
+        str(BENCH / "species_groups.tsv"),
+    log:
+        str(LOGS / "species_groups.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p $(dirname {log}) {params.outdir}
+        python3 -I {params.scripts}/species_groups.py \
+            --universe        {input.universe} \
+            --stats-present   {input.present} \
+            --profile-db      {input.db} \
+            --out-dir         {params.outdir} \
+            --min-members     {params.minmem} 2>&1 | tee {log}
+        """
+
+
+_GROUP_CACHE: dict[tuple, list] = {}
+
+
+def read_groups(index_path) -> list:
+    """Rows of species_groups.tsv as dicts.
+
+    Cached on path+mtime+size, not path alone -- see _cache_key(). If the
+    species_groups checkpoint re-runs and produces a different group set, a
+    path-keyed cache would keep handing out the old one for the rest of the
+    process and the stores would be built for the wrong groups, silently.
+    """
+    ck = _cache_key(index_path)
+    if ck not in _GROUP_CACHE:
+        with open(str(index_path), newline="") as fh:
+            _GROUP_CACHE[ck] = list(csv.DictReader(fh, delimiter="\t"))
+    return _GROUP_CACHE[ck]
+
+
+def groups_with_store(wildcards=None) -> list:
+    """Group ids that get a matrix store.
+
+    A singleton group gets none: there is no within-group pair for the
+    build-time compare to produce, and rather than depend on how zipstrain
+    handles a zero-pair store, typing against such a group is a single direct
+    `--method standard` comparison. species_groups.tsv records which is which
+    so the typing tool reads the branch rather than inferring it.
+    """
+    index = (checkpoints.species_groups.get().output.index
+             if wildcards is not None else GROUP_INDEX)
+    return [r["group_id"] for r in read_groups(index)
+            if str(r.get("has_store", "")).lower() == "true"]
+
+
+def agg_group_stores(wildcards):
+    return expand(str(GROUPS / "stores" / "{group}" / "all_comparisons.parquet"),
+                  group=groups_with_store(wildcards))
+
+
+def group_reference(group_id: str) -> str:
+    for row in read_groups(GROUP_INDEX):
+        if row["group_id"] == group_id:
+            return row["reference"]
+    raise WorkflowError(
+        f"group {group_id!r} is not in {GROUP_INDEX}. The group index and the "
+        f"store directories have diverged; delete {GROUPS}/stores and re-run.")
+
+
+rule species_store:
+    """Build ONE group's scoped matrix store, and its within-group matrix.
+
+    --scope <reference> is what makes this shippable. It reaches
+    build_matrix_hdf5(genome=scope), which keeps one whole-genome matrix per
+    genome in scope, and the store costs roughly one byte per reference
+    position per sample. Unscoped over 151 references and 809 samples that
+    measured ~250 GB; scoped to a single ~2.5 Mb reference over a few hundred
+    members it is well under a gigabyte, and the whole set is a couple of GB.
+
+    The kernel and `calculate` are FROZEN INTO the store.
+    _validate_existing_matrix_run (matrix_workflow.py:99-145) checks a later
+    run's min_cov, ani_method/storage mode and `calculate` against the store's
+    metadata and raises on mismatch, so a store built for genome_ani under the
+    block kernel can never answer a query wanting max_identical_stretch. Built
+    with the anchor kernel and calculate=all for that reason, independent of
+    what the big all-vs-all used.
+
+    `zipstrain compare` is used rather than `utilities build-matrix-db` so that
+    the store lands at exactly the path the query-time append expects --
+    <run-dir>/intermediate_files/matrix_db.h5 -- with zipstrain doing its own
+    profile staging. A query then runs the SAME command with a profile-db of
+    the members plus itself: run_matrix_compare diffs against the store's
+    sample list, appends only the new profile, and skips every pair that
+    already has a completion key.
+
+    MEMBERSHIP IS NOW EVERY INCLUDED GENOME in the group, not one
+    representative per cluster. B. longum goes from ~240 members to ~302
+    (~45k within-group pairs), and pair count is quadratic, so this is the
+    rule whose cost changed most. It runs on CPU with the numpy backend: the
+    GPU was for the global all-vs-all, which no longer exists.
+
+    It also inherits that rule's node-local scratch pattern. On the global
+    compare, moving the working directory to $SLURM_SCRATCH took the run from
+    hours to 37 minutes -- the store build is many small random writes, and
+    GPFS is the wrong filesystem for them. Same shape of work here, so the
+    same treatment, with the result copied back on success.
+    """
+    input:
+        manifest = GROUPS / "groups" / "{group}" / "profiles.csv",
+        index    = GROUP_INDEX,
+        stb      = STB,
+        bed      = ASSETS / "genomes_bed_file.bed",
+    output:
+        parquet = GROUPS / "stores" / "{group}" / "all_comparisons.parquet",
+        store   = GROUPS / "stores" / "{group}" / "intermediate_files" / "matrix_db.h5",
+    params:
+        rundir = lambda w: GROUPS / "stores" / w.group,
+        scope  = lambda w: group_reference(w.group),
+        ani    = ANI_METHOD,
+        mincov = MIN_COV,
+        kernel = SPECIES_KERNEL,
+        calc   = SPECIES_CALCULATE,
+        backend = SPECIES_BACKEND,
+        memgb  = SPECIES_MEM_GB,
+        scratch = int(COMPARE_SCRATCH),
+        min_gb  = COMPARE_SCRATCH_MIN_GB,
+    threads: int(config.get("species_threads", 8))
+    benchmark:
+        str(BENCH / "species_store" / "{group}.tsv"),
+    log:
+        str(LOGS / "species_store" / "{group}.log"),
+    shell:
+        activate(COMPARE_ENV) + r"""
+        mkdir -p $(dirname {log}) {params.rundir}
+        n=$(( $(wc -l < {input.manifest}) - 1 ))
+        echo "group {wildcards.group}: $n member(s), scope {params.scope}"
+
+        # Cap the BLAS thread pool. numpy's backend spawns one thread per
+        # physical core regardless of the Slurm allocation, which oversubscribes
+        # a shared node and is often SLOWER than the allocation's own width.
+        export OMP_NUM_THREADS={threads}
+        export OPENBLAS_NUM_THREADS={threads}
+        export MKL_NUM_THREADS={threads}
+
+        # Work on node-local disk when asked, then copy back. The store build
+        # is many small random writes; on GPFS that dominated the runtime.
+        FINAL="{params.rundir}"
+        RUNDIR="$FINAL"
+        if [ "{params.scratch}" = "1" ]; then
+            # ${{SLURM_SCRATCH:-}} and not $SLURM_SCRATCH: set -u is on, and the
+            # variable is absent outside a Slurm allocation.
+            if [ -z "${{SLURM_SCRATCH:-}}" ]; then
+                echo "ERROR: compare_scratch is set but SLURM_SCRATCH is unset." >&2
+                echo "       It only exists inside a Slurm job -- run via sbatch," >&2
+                echo "       or set compare_scratch: false for a local run." >&2
+                exit 1
+            fi
+            RUNDIR="$SLURM_SCRATCH/store_{wildcards.group}"
+            AVAIL_GB=$(df -BG --output=avail "$SLURM_SCRATCH" | tail -1 | tr -dc '0-9')
+            echo "node-local scratch: $RUNDIR  (${{AVAIL_GB}} GB free)"
+            if [ "$AVAIL_GB" -lt "{params.min_gb}" ]; then
+                echo "ERROR: only ${{AVAIL_GB}} GB free on $SLURM_SCRATCH; need" >&2
+                echo "       {params.min_gb} GB. A scoped store is well under a GB," >&2
+                echo "       but zipstrain also stages profiles there. Request a" >&2
+                echo "       node with more local disk, or lower" >&2
+                echo "       compare_scratch_min_gb." >&2
+                exit 1
+            fi
+            rm -rf "$RUNDIR"
+            mkdir -p "$RUNDIR"
+        fi
+
+        zipstrain compare \
+            --profile-db     {input.manifest} \
+            --run-dir        "$RUNDIR" \
+            --method         matrix \
+            --scope          {params.scope} \
+            --stb-file       {input.stb} \
+            --bed-file       {input.bed} \
+            --ani-method     {params.ani} \
+            --min-cov        {params.mincov} \
+            --compare-kernel {params.kernel} \
+            --calculate      {params.calc} \
+            --backend        {params.backend} \
+            --memory-limit-gb {params.memgb} \
+            --execution-mode local > {log} 2>&1
+
+        # Copy back BEFORE the output checks, so the checks test what actually
+        # lands in the panel rather than what exists on a scratch disk that is
+        # about to disappear with the job.
+        if [ "$RUNDIR" != "$FINAL" ]; then
+            mkdir -p "$FINAL"
+            # matrix_profiles/ is deliberately not copied: zipstrain wipes and
+            # repopulates it on every append (_stage_profiles), and its entries
+            # are symlinks into this node's scratch -- they would ship as
+            # dangling links.
+            cp -a "$RUNDIR"/. "$FINAL"/
+            rm -rf "$FINAL/intermediate_files/matrix_profiles"
+            echo "copied store back to $FINAL"
+        fi
+
+        [ -s {output.store} ] || {{
+            echo "ERROR: no matrix store for group {wildcards.group} (see {log})" >&2
+            exit 1; }}
+        [ -e {output.parquet} ] || {{
+            echo "ERROR: no all_comparisons.parquet for group {wildcards.group}" >&2
+            echo "       (see {log})" >&2
+            exit 1; }}
+        echo "store: $(du -sh {output.store} | cut -f1)"
+        """
+
+
+rule database:
+    """Assemble the shippable database.
+
+    WHAT SHIPS, and why each piece is needed to type a new sample:
+      reference/   the FASTA, STB and bowtie2 index -- a query must be mapped
+                   against the SAME reference, or its profile is not comparable
+      assets/      bed, genome lengths, null model, profiling contract -- so a
+                   query is profiled with the same contract, and without
+                   re-paying the fixed asset cost
+      profiles/    per ship_profiles: all | singletons_only | none.
+                   A single-member group has no store, so typing against it is
+                   a direct `--method standard` comparison that MUST read the
+                   member's profile -- those can never be omitted. Whether the
+                   stored groups' profiles are needed depends on whether
+                   appending to a store reads them; until that is confirmed,
+                   singletons_only is the smallest safe setting.
+      stores/      one scoped matrix store per group -- the fast path
+      tables/      species_groups, the exclusion record and the double-mapping
+                   report. No representatives or cluster_synonyms: there is no
+                   dereplication, so every included genome is in its group
+                   directly and nothing stands in for anything else.
+
+    matrix_profiles/ is DELETED from each shipped store. _stage_profiles
+    (matrix_workflow.py:176) wipes and repopulates that directory on every
+    append, so it is transient; what it holds here are symlinks into this
+    machine's scratch, which on a user's machine would be dangling links that
+    look like a corrupt store.
+    """
+    input:
+        stores   = agg_group_stores,
+        index    = GROUP_INDEX,
+        excl     = ANALYSIS / "presence_exclusions.tsv",
+        doubles  = ANALYSIS / "double_mapping_report.tsv",
+        universe = TYPING_META,
+        db       = PROFILES / "profiles.csv",
+        panel    = BASE / "manifest.tsv",
+        reference = REFERENCE,
+        stb      = STB,
+        bed      = ASSETS / "genomes_bed_file.bed",
+        lengths  = ASSETS / "genome_lengths.parquet",
+        null     = ASSETS / "null_model.parquet",
+        contract = ASSETS / "profiling_contract.json",
+    output:
+        manifest = DB / "manifest.tsv",
+        profiles = DB / "profiles.csv",
+    params:
+        dbdir   = DB,
+        stores  = GROUPS / "stores",
+        bt2     = BT2_PREFIX,
+        scripts = SCRIPTS,
+        ship    = SHIP_PROFILES,
+        # dereplicated / ship_profiles / n_genomes are written by
+        # assemble_database from its OWN arguments -- repeating them here put
+        # duplicate keys in the manifest.
+        extra   = (f"store_compare_kernel={SPECIES_KERNEL} "
+                   f"store_calculate={SPECIES_CALCULATE} "
+                   f"store_min_cov={MIN_COV} "
+                   f"store_ani_method={ANI_METHOD}"),
+    benchmark:
+        str(BENCH / "database.tsv"),
+    log:
+        str(LOGS / "database.log"),
+    shell:
+        activate(CONDA_ENV) + r"""
+        mkdir -p $(dirname {log}) {params.dbdir}
+        python3 -I {params.scripts}/assemble_database.py \
+            --out-dir         {params.dbdir} \
+            --reference       {input.reference} \
+            --stb             {input.stb} \
+            --bowtie2-prefix  {params.bt2} \
+            --assets          {input.bed} {input.lengths} {input.null} {input.contract} \
+            --tables          {input.excl} {input.doubles} {input.universe} {input.index} \
+            --universe        {input.universe} \
+            --group-index     {input.index} \
+            --ship-profiles   {params.ship} \
+            --profile-db      {input.db} \
+            --stores-dir      {params.stores} \
+            --panel-manifest  {input.panel} \
+            --extra           {params.extra} 2>&1 | tee {log}
+        """
+
+
+# =========================================================== test mode only ==
+# needs no conda activation.
+
+def _resource_report(outcome: str) -> None:
+    """Summarise per-rule resource use. Never raises -- a reporting problem
+    must not change or obscure the workflow's own outcome."""
+    import subprocess
+    try:
+        Path(RESULTS).mkdir(parents=True, exist_ok=True)
+        cmd = [sys.executable, "-I", str(SCRIPTS / "resource_report.py"),
+               "--run-dir", str(BASE),
+               "--profile", str(ROOT / "workflow" / "slurm"),
+               "--csv", str(RESULTS / "resource_usage.csv")]
+        print(f"\n{'=' * 72}\nresource usage ({outcome})\n{'=' * 72}")
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        print(r.stdout or "", end="")
+        if r.returncode != 0:
+            print(f"(resource report exited {r.returncode})")
+            if r.stderr:
+                print(r.stderr.strip()[:800])
+    except Exception as exc:                       # noqa: BLE001
+        print(f"(resource report unavailable: {type(exc).__name__}: {exc})")
+
+
+onsuccess:
+    _resource_report("workflow completed")
+
+
+onerror:
+    _resource_report("workflow FAILED — check which rule hit its limit")

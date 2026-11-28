@@ -29,3 +29,6 @@ __pycache__/
 *.pyc
 .venv/
 .DS_Store
+
+# site-specific values (real paths, accounts); committed configs hold CHANGE_ME
+config/*.local.yaml

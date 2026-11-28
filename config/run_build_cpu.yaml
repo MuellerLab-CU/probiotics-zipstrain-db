@@ -1,0 +1,165 @@
+# BUILD mode, CPU-only, NO DEREPLICATION.
+#
+#   snakemake --profile workflow/slurm -s workflow/Snakefile \
+#             --configfile config/run_build_cpu.yaml
+#
+# Output goes to panel_db/<panel_name>/, a durable artifact that query runs
+# read. The old panel is untouched -- this writes beside it under a new name.
+#
+# WHAT CHANGED FROM run_build_gpu.yaml
+#
+# 1. No global all-vs-all and no dereplication. Those rules existed only to
+#    cluster the collection and pick one representative per cluster. Every
+#    included genome now goes into its group's store directly.
+#
+#    Why: a representative is not a safe stand-in for its cluster. popANI is a
+#    distance and distances add, so with a 99.999 clustering threshold a query
+#    essentially identical to a cluster MEMBER can sit up to two cluster radii
+#    from that member's REPRESENTATIVE:
+#        d(query, rep) <= d(query, member) + d(member, rep)
+#    On the first build that put 18 of 18 EVC001 samples just below the
+#    same-strain cutoff against their representative, while samples of the
+#    representative's own strain cleared it comfortably. The near-miss looked
+#    like weak evidence rather than a reference artifact, which is what made
+#    it dangerous.
+#
+#    Cost: within-group pairs are quadratic, and B. longum goes from ~240
+#    members to ~302 (~45k pairs). Against that, the deleted all-vs-all was
+#    ~327k pairs over the whole collection, so the build should come out
+#    FASTER overall.
+#
+# 2. CPU only. The GPU was there for the all-vs-all. The per-group stores are
+#    small enough for the numpy backend on a CPU node.
+#
+# 3. ship_profiles decides what lands in the database's profiles/ directory.
+
+mode: build
+panel_name: "full_bifido_gtdb_r232_nodedup"      # -> panel_db/<panel_name>/
+
+root: "."
+panel_db_dir: "CHANGE_ME"
+
+# ---- stage 1: quality control -------------------------------------------
+# UNCHANGED, and now carrying more weight. Representative selection used to
+# pick the best assembly per cluster on completeness and contamination, which
+# implicitly kept poor assemblies out of the panel. Without dereplication a
+# fragmented assembly of the right strain is in the store on its own merits,
+# and a thin profile can produce a misleadingly low popANI against a query
+# that genuinely is that strain. CheckM2 is the only thing guarding that now.
+run_checkm2: true
+candidate_metadata: "CHANGE_ME"
+probiotics_dir:     "CHANGE_ME"
+checkm2_database:   "CHANGE_ME"
+checkm2_conda_env:  "checkm2"
+checkm2_threads: 16
+checkm2_extension: ".fna"       # CheckM2 cannot read gzipped FASTA
+checkm2_force: true             # it refuses to reuse an output directory
+
+# Subspecies labelling is data, not code, so the workflow stays taxon-agnostic.
+subspecies_rules: "config/subspecies_rules_bifidobacterium.tsv"
+
+qc_min_length: 1700000
+qc_max_length: 3300000
+qc_min_completeness: 95.0
+qc_max_contamination: 5.0
+
+conda_module: "miniforge"
+
+# ---- stage 2: reads -> profiles -----------------------------------------
+reference_fasta: "CHANGE_ME"
+reference_stb:   "CHANGE_ME"
+gtdb_taxonomy:   "CHANGE_ME"
+
+# TWO ENVIRONMENTS, AND THIS IS NOT ABOUT GPUs.
+#   conda_env          zipstrain 1.2.2 -- makes every profile, exactly as the
+#                      shipped ones were made
+#   compare_conda_env  zipstrain 1.3.0 -- the per-group stores emit --scope and
+#                      --compare-kernel, which 1.2.2 does not have
+# The _gpu name says which zipstrain the environment holds, not which device
+# it uses. The device comes from species_matrix_backend, which is numpy here.
+conda_env: "zipstrain_bifido"
+compare_conda_env: "zipstrain_bifido_gpu"
+
+# GTDB IS LEFT UNTOUCHED, as before: no probiotic maps to B. animalis_B or the
+# two sp959* MAG references, so they are positive markers for their groups
+# rather than a source of ambiguity. Ambiguity is handled by excluding
+# PROBIOTIC genomes (presence_exclusions), which needs no re-mapping --
+# competitive mapping is per-sample, so dropping one sample changes nothing
+# about any other.
+
+# A catalogue entry, not a sample: one depth, one seed, nothing to replicate.
+build_depth: 100
+build_seed: 1
+error_free: true
+
+bowtie2_build_threads: 16
+bowtie2_threads: 8
+bowtie2_extra: ""
+samtools_sort_threads: 4
+samtools_sort_mem: "768M"
+samtools_view_flags: "-F 4"
+profile_threads: 8
+
+ani_method: "popani"
+min_cov: 5
+
+# ---- stage 3: presence rules --------------------------------------------
+# Leave at 0. A ~0.55 breadth floor was considered and rejected: the marginal
+# secondary references carry 0.9-1.3 M co-coverable sites against the
+# primaries' 1.3-1.6 M, so low breadth there means "covers half a reference",
+# not "little evidence" -- and a floor drops both B. infantis hits (0.506,
+# 0.518), making both references single-present and stopping the
+# double-mapping rule from firing at all.
+presence_min_breadth: 0.0
+
+# ---- stage 4: per-species group stores and the database ------------------
+build_database: true
+
+# FROZEN INTO EVERY STORE. _validate_existing_matrix_run compares a later
+# run's min_cov, ani_method and calculate against the store's metadata and
+# raises on mismatch, so a store built for genome_ani under the block kernel
+# can never answer a query wanting max_identical_stretch. Not recoverable
+# later without rebuilding all 25 stores -- which is why it is anchor/all.
+species_matrix_kernel: "anchor"
+species_calculate: "all"
+
+# CPU. numpy, not torch-cpu: one less moving part, and the stores are small.
+species_matrix_backend: "numpy"
+species_memory_limit_gb: 10
+species_threads: 32
+
+# A one-member group gets no store: there is no within-group pair to compute,
+# and typing against it is a single direct --method standard comparison.
+# NOTE this set shrinks now. Groups that were singletons only because their
+# cluster collapsed to one representative may now hold several genomes and get
+# a store, which means fewer --method standard fallbacks at typing time.
+species_min_members: 2
+
+# Node-local disk for the per-group store builds. On the deleted all-vs-all
+# this took the run from hours to 37 minutes: the store build is many small
+# random writes and GPFS is the wrong filesystem for them. The same shape of
+# work happens per group, so the same treatment applies, with the result
+# copied back to the panel on success.
+#
+# The floor is small because a SCOPED store is well under a GB -- unlike the
+# 320 GB the unscoped all-vs-all needed. It is not zero because zipstrain also
+# stages profiles into the run directory.
+compare_scratch: true
+compare_scratch_min_gb: 16
+
+# What the shipped database carries in profiles/:
+#   all             every included genome (~13 GB on this data)
+#   singletons_only only the members of groups with no store -- those are
+#                   typed with --method standard, which has no store to read
+#                   from and MUST have the profile file
+#   none            nothing (storeless groups' profiles are still forced in)
+#
+# singletons_only is the smallest setting that provably cannot break typing.
+# Whether a STORED group's member profiles are read when a query is appended
+# is not yet confirmed: `zipstrain utilities append-matrix-db` takes only a
+# directory of NEW profiles, which suggests they are not. Confirm that, then
+# this can stay as it is; if it turns out they are read, set `all`.
+#
+# Changing this is cheap: `rule database` is a copy step, so flipping the flag
+# and re-running that one rule costs minutes and does not touch the stores.
+ship_profiles: "singletons_only"

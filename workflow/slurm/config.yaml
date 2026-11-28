@@ -1,0 +1,130 @@
+# Snakemake Slurm profile for CURC Alpine -- CPU ONLY.
+#   snakemake --profile workflow/slurm -s workflow/Snakefile --configfile config/run_build_cpu.yaml
+#
+# Needs the executor plugin:  pip install snakemake-executor-plugin-slurm
+#
+# NO GPU ENTRIES. The rule that needed an accelerator was the global all-vs-all
+# (~327k pairs), and that rule no longer exists. What remains is per-group and
+# scoped, and runs on CPU with the numpy backend.
+#
+# The mapping-stage numbers are MEASURED on one genome x 3 seeds x 9 depths
+# (27 samples) against the 151-genome / 325 MB Bifidobacterium reference:
+#
+#   simulate      5m51s   peak RSS   60 MB
+#   map+profile  15m07s   peak RSS 1587 MB   (17.1 s/sample map, 15.0 s/sample
+#                                             profile, plus a ~3 min one-off
+#                                             bowtie2 index build)
+#   compare       4m09s   peak RSS 1426 MB   (0.71 s/pair, 351 pairs)
+#
+# CheckM2's numbers come from Barry's own standalone run over ~820 genomes:
+# 32 GB / 16 cores / well inside 12 h.
+#
+# species_store is the one rule whose cost genuinely changed, for two reasons
+# at once: membership went from representatives to every included genome
+# (B. longum ~240 -> ~302, and pairs are QUADRATIC: ~29k -> ~45k), and the
+# engine went from an H200 to numpy on CPU. The 0.71 s/pair above is a CPU
+# number from the block kernel; anchor+all computes more per pair. 24 h is
+# sized to absorb that without anyone having to predict the factor -- check
+# benchmarks/species_store/*.tsv after the first run and tighten it.
+
+executor: slurm
+jobs: 100
+
+cores: 32
+local-cores: 2
+
+default-resources:
+  - slurm_account="amc-general"
+  - slurm_partition="acpu"
+  - qos="cpu-normal"
+  - mem_mb=8000
+  - runtime=60
+
+set-threads:
+  - checkm2=16
+  - simulate=2
+  - bowtie2_index=16
+  - bowtie2_map=8
+  - profile_assets=2
+  - profile_one=2
+  - genome_stats_long=8
+  - species_store=32
+
+set-resources:
+  # ---- stage 1: quality control ----------------------------------------
+  # One job over the whole genome directory. Scattering would be wrong:
+  # CheckM2 loads a DIAMOND database and a lightgbm model once and amortises
+  # both across the input, so 820 one-genome jobs pay that setup 820 times.
+  - checkm2:mem_mb=32000
+  - checkm2:runtime=720                                    # 12 h
+
+  # qc_preprocess is a localrule -- a merge and a few vectorised comparisons
+  # over ~800 rows. It needs no Slurm entry.
+
+  # ---- stage 2: reads -> profiles --------------------------------------
+  - simulate:mem_mb=1000
+  - simulate:runtime=15
+
+  - merge_reads:mem_mb=2000                                # pure python
+  - merge_reads:runtime=10
+
+  - bowtie2_index:mem_mb=4000
+  - bowtie2_index:runtime=20
+
+  - bowtie2_map:mem_mb=4000
+  - bowtie2_map:runtime=20
+
+  - samples_table:mem_mb=2000
+  - samples_table:runtime=10
+
+  - profile_assets:mem_mb=4000
+  - profile_assets:runtime=30
+
+  - profile_one:mem_mb=4000
+  - profile_one:runtime=20
+
+  - profile_db:mem_mb=2000
+  - profile_db:runtime=15
+
+  - manifest:mem_mb=2000
+  - manifest:runtime=10
+
+  # ---- stage 3: mapping stats and presence rules -----------------------
+  # presence_exclusions and species_groups are localrules -- pandas over the
+  # ~122k-row stats table and a groupby over the included genomes.
+  #
+  # These two are NOT local, despite being cheap in CPU terms:
+  #   genome_stats_long  ~800 parquet opens on GPFS (latency-bound, hence the
+  #                      8 reader threads set above)
+  #   database           copies several GB of profiles
+  - genome_stats_long:mem_mb=16000
+  - genome_stats_long:runtime=30
+
+  - database:mem_mb=8000
+  - database:runtime=120
+
+  # ---- stage 4: per-species group stores -------------------------------
+  # One job per group, scattered. 25 groups, and the distribution is extremely
+  # skewed: B. longum holds ~302 members (~45k pairs) and the next largest is
+  # ~98. Runtime is sized for the WORST group, since one set-resources entry
+  # covers them all; the small ones finish in minutes and the queue absorbs
+  # the difference.
+  #
+  # mem_mb must stay above species_memory_limit_gb (10 GB) with room to spare:
+  # that is zipstrain's own budget, not the job's, and the DuckDB compare
+  # store is built in host RAM alongside it.
+  #
+  # --constraint for node-local disk: compare_scratch is on, and the rule
+  # refuses to start if SLURM_SCRATCH is unset rather than silently writing to
+  # shared scratch. If acpu nodes do not all have local disk, add the
+  # appropriate constraint here.
+  - species_store:mem_mb=24000
+  - species_store:runtime=1440                             # 24 h
+
+restart-times: 0
+keep-incomplete: true
+max-jobs-per-second: 5
+latency-wait: 60
+rerun-incomplete: true
+printshellcmds: true
+keep-going: true
