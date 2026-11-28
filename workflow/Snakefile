@@ -89,7 +89,10 @@ SCRIPTS    = ROOT / "scripts"
 # ambiguous, and the taxon file may hold only taxon keys.
 TAXON_KEYS_REQUIRED = ("gtdb_taxa", "gtdb_include_split_taxa", "reference_tag",
                        "qc_min_length", "qc_max_length", "qc_tier1_min_n50")
-TAXON_KEYS = TAXON_KEYS_REQUIRED + ("subspecies_rules",)
+TAXON_KEYS = TAXON_KEYS_REQUIRED + (
+    "subspecies_rules", "qc_min_completeness", "qc_max_contamination",
+    "qc_tier1_max_contigs", "qc_tier2_max_contigs", "qc_tier2_min_n50",
+    "qc_complete_levels")
 if "taxon_config" not in config:
     raise WorkflowError("config is missing taxon_config, the taxon settings file "
                         "(e.g. config/taxa/bifidobacterium.yaml).")

@@ -66,18 +66,6 @@ checkm2_threads: 16
 checkm2_extension: ".fna"       # CheckM2 cannot read gzipped FASTA
 checkm2_force: true             # it refuses to reuse an output directory
 
-# Tiering. Tier1: assembly level in qc_complete_levels, <= qc_tier1_max_contigs,
-# N50 >= qc_tier1_min_n50, length in bounds. Tier2: <= qc_tier2_max_contigs,
-# N50 >= qc_tier2_min_n50, length in bounds, completeness/contamination within
-# limits. Anything else is Rejected with a reason. The genome-size bounds
-# (qc_min_length, qc_max_length, qc_tier1_min_n50) are in taxon_config.
-qc_min_completeness: 95.0
-qc_max_contamination: 5.0
-qc_tier1_max_contigs: 3
-qc_tier2_max_contigs: 250
-qc_tier2_min_n50: 20000
-qc_complete_levels: ["Complete Genome", "Chromosome"]
-
 # ---- stage 2: reads -> profiles -----------------------------------------
 # GTDB IS LEFT UNTOUCHED, as before: no probiotic maps to B. animalis_B or the
 # two sp959* MAG references, so they are positive markers for their groups

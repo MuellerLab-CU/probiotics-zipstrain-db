@@ -14,7 +14,21 @@ reference_tag: "bifidobacterium_split"
 # Optional: species/marker/label rules giving species_subsp.
 subspecies_rules: "config/subspecies_rules_bifidobacterium.tsv"
 
-# Genome-size dependent QC bounds (bp).
+# ---- QC: what counts as a good genome of this taxon -----------------------
+# Tier1: assembly level in qc_complete_levels, <= qc_tier1_max_contigs,
+#        N50 >= qc_tier1_min_n50, length within bounds.
+# Tier2: <= qc_tier2_max_contigs, N50 >= qc_tier2_min_n50, length within bounds,
+#        CheckM2 completeness/contamination within limits.
+# Anything else is Rejected, with the reason recorded.
+#
+# Genome size (bp): required, no default.
 qc_min_length: 1700000
 qc_max_length: 3300000
 qc_tier1_min_n50: 1700000
+# Optional; the values shown are the defaults.
+qc_min_completeness: 95.0
+qc_max_contamination: 5.0
+qc_tier1_max_contigs: 3          # chromosome + plasmids; raise for plasmid-rich taxa
+qc_tier2_max_contigs: 250
+qc_tier2_min_n50: 20000
+qc_complete_levels: ["Complete Genome", "Chromosome"]
