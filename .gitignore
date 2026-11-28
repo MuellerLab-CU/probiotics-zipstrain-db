@@ -16,6 +16,7 @@ results/
 refdata/
 *.tar.zst
 *.tar.gz
+panel_db/
 
 # data
 *.bam
