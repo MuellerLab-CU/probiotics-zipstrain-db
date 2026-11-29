@@ -501,10 +501,6 @@ def agg_shards(wildcards):
                   acc_s=sorted(a.replace(".", "_") for a in accs))
 
 
-def agg_bams(wildcards):
-    return expand(str(MAPPED / "{sample}.bam"), sample=all_samples(wildcards))
-
-
 def agg_profiles(wildcards):
     return expand(str(PROFILES / "{sample}" / "{sample}_profile.parquet"),
                   sample=all_samples(wildcards))
@@ -587,7 +583,7 @@ wildcard_constraints:
 #   database           copies several GB of profiles
 # Running any of those on a login node is antisocial at best and OOM-killed by
 # the node's cgroup at worst. They are ordinary Slurm jobs with real memory.
-localrules: all, check_inputs, merge_reads, simulation_params, mapping_params, profile_params, samples_table, profile_db, manifest, \
+localrules: all, check_inputs, merge_reads, simulation_params, mapping_params, profile_params, profile_db, manifest, \
             qc_preprocess, presence_exclusions, species_groups
 
 
@@ -972,30 +968,6 @@ rule mapping_params:
         """
 
 
-rule samples_table:
-    """Write the sample_name,bamfile table that `zipstrain profile` reads."""
-    input:
-        bams  = agg_bams,
-        reads = FASTQ / "reads.csv",
-    output:
-        samples = MAPPED / "samples.txt",
-    benchmark:
-        str(BENCH / "samples_table.tsv"),
-    run:
-        # Derive each path from its sample name rather than zipping the sample
-        # list against input.bams. expand() happens to preserve order today,
-        # but a silent mis-pairing here would label every profile with the
-        # wrong sample and nothing downstream would notice.
-        names = all_samples()
-        Path(output.samples).parent.mkdir(parents=True, exist_ok=True)
-        with open(output.samples, "w", newline="") as fh:
-            w = csv.writer(fh)
-            w.writerow(["sample_name", "bamfile"])
-            for name in names:
-                w.writerow([name, str((Path(MAPPED) / f"{name}.bam").resolve())])
-        print(f"{len(names)} BAMs -> {output.samples}")
-
-
 rule profile_assets:
     """Build the profiling assets once, before any profile job is scattered.
 
@@ -1095,7 +1067,8 @@ rule profile_one:
 
 
 rule profile_db:
-    """The profile table. In build mode this IS the first deliverable."""
+    """profiles.csv: every profile (profile_name, absolute profile_location),
+    the table later rules read."""
     input:
         # Every per-sample parquet by name, not a marker: Snakemake then knows
         # a missing or stale one must be rebuilt, and the rule cannot run on a

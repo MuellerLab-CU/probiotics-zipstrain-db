@@ -51,9 +51,12 @@ set-resources:
   - bowtie2_map:runtime=20
 
   # ---- 4. profiling -------------------------------------------------------
+  # profile_assets builds the bed file and null model only, once.
   - profile_assets:mem_mb=4000
   - profile_assets:runtime=30
-  - profile_one:mem_mb=4000
+  # Measured over 819 genomes at 2 threads: median 96 s, max 376 s;
+  # memory median 464 MB, max 638 MB.
+  - profile_one:mem_mb=2000
   - profile_one:runtime=20
 
   # ---- 5. presence rules --------------------------------------------------
