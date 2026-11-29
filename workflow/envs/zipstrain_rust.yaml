@@ -1,0 +1,37 @@
+# The zipstrain env plus the Rust profiler plugin, for comparing backends.
+
+name: zipstrain2-0-rust
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.12.16
+  - zipstrain=2.0.0
+  - bowtie2=2.5.5
+  - samtools=1.24
+  - htslib=1.24
+  - sylph=1.0.0
+  - prodigal=2.6.3
+  # zipstrain's own package metadata bounds these; the bioconda recipe does not,
+  # so they are pinned explicitly to versions inside zipstrain's declared ranges.
+  - duckdb=1.5.6
+  - pandas=2.3.3
+  - pyarrow=22.0.0
+  - polars=2.2.0
+  - numpy=2.5.5
+  - h5py=3.16.0
+  - scipy=1.18.1
+  - pydantic=2.14.4
+  - click=8.5.1
+  - rich=14.3.4
+  - plotly=6.9.0
+  - matplotlib-base=3.11.2
+  - seaborn=0.13.2
+  - psutil=7.2.2
+  - aiofiles=25.1.0
+  - pytorch=2.14.1   # pulled in by the bioconda recipe; unused (compare backend is numpy)
+  - pip=26.2.2
+  - pip:
+    # Not on bioconda at 0.2.0 (only 0.1.x, the 1.x line). Requires zipstrain
+    # >=2.0.0,<3, which pip finds already installed by conda above.
+    - zipstrain-rust-profiler==0.2.0
