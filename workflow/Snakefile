@@ -549,7 +549,8 @@ VIEW_FLAGS    = config.get("samtools_view_flags", "-F 4")
 
 def final_outputs():
     out = [PROFILES / "profiles.csv", BASE / "manifest.tsv", REF_PROVENANCE,
-           FASTQ / "simulation_params.tsv", MAPPED / "mapping_params.tsv"]
+           FASTQ / "simulation_params.tsv", MAPPED / "mapping_params.tsv",
+           PROFILES / "profile_params.tsv"]
     if RUN_QC:
         out.append(INCLUDED_META)
     # The presence rules are the end of the analysis chain now that
@@ -586,7 +587,7 @@ wildcard_constraints:
 #   database           copies several GB of profiles
 # Running any of those on a login node is antisocial at best and OOM-killed by
 # the node's cgroup at worst. They are ordinary Slurm jobs with real memory.
-localrules: all, check_inputs, merge_reads, simulation_params, mapping_params, samples_table, profile_db, manifest, \
+localrules: all, check_inputs, merge_reads, simulation_params, mapping_params, profile_params, samples_table, profile_db, manifest, \
             qc_preprocess, presence_exclusions, species_groups
 
 
@@ -996,27 +997,15 @@ rule samples_table:
 
 
 rule profile_assets:
-    """Build the shared profiling assets once, before anything is scattered.
+    """Build the profiling assets once, before any profile job is scattered.
 
-    WHY THIS RULE EXISTS -- two reasons, and the second is a correctness one.
-
-    1. Cost. MEASURED on the 16-genome build: 252.6 s, of which ~183 s is the
-       one sample it profiles, so asset generation -- bed, genome lengths, null
-       model over the 336 Mb reference -- is about 70 s. Small, but it is pure
-       duplication if every one of hundreds of jobs repeats it.
-
-    2. Races. zipstrain writes <reference>.fai and the assets lazily on first
-       use. Several hundred concurrent `zipstrain profile` processes would
-       create them at the same time and corrupt each other -- profile.py says
-       as much where it builds the index. Materialising both before any
-       per-sample job starts removes the race rather than hoping it is benign.
-
-    zipstrain has no assets-only mode, so this profiles ONE sample to force
-    their creation. That sample's parquet lands in assets/, outside profiles/,
-    where profile_db will not count it.
+    bed, genome lengths, null model and profiling contract depend only on the
+    reference and STB, so they are built once and passed to every profile_one
+    job, which would otherwise build its own. prepare_profiling_assets() is the
+    function `zipstrain profile` itself uses to build them (checked: identical
+    contents), and it needs no sample, so adding a genome never rebuilds them.
     """
     input:
-        samples   = MAPPED / "samples.txt",
         reference = REFERENCE,
         stb       = STB,
     output:
@@ -1024,13 +1013,8 @@ rule profile_assets:
         lengths  = ASSETS / "genome_lengths.parquet",
         null     = ASSETS / "null_model.parquet",
         contract = ASSETS / "profiling_contract.json",
-        # Beside the reference, not in the run: samtools puts it there and
-        # every later job expects to find it. Declared so Snakemake enforces
-        # "this exists before any profile_one starts".
-        fai      = str(REFERENCE) + ".fai",
     params:
-        rundir = ASSETS_RUN,
-    threads: int(config.get("profile_threads", 8))
+        out = ASSETS,
     benchmark:
         str(BENCH / "profile_assets.tsv"),
     log:
@@ -1039,17 +1023,11 @@ rule profile_assets:
         ENV_ZIPSTRAIN
     shell:
         r"""
-        mkdir -p $(dirname {log}) {params.rundir}
-        samtools faidx {input.reference}
-        # One sample: the header plus the first data row. Same comma format
-        # samples_table writes -- zipstrain accepts it despite --input-table
-        # being documented as TSV, and this is the format already in use.
-        head -n 2 {input.samples} > {params.rundir}/one_sample.csv
-        zipstrain profile \
-            --input-table     {params.rundir}/one_sample.csv \
-            --reference-fasta {input.reference} \
-            --stb-file        {input.stb} \
-            --run-dir         {params.rundir} > {log} 2>&1
+        mkdir -p $(dirname {log})
+        python -I -c "
+from zipstrain.profile import prepare_profiling_assets
+prepare_profiling_assets(reference_fasta='{input.reference}', stb_file='{input.stb}',
+                         output_dir='{params.out}')" > {log} 2>&1
         for f in {output.bed} {output.lengths} {output.null} {output.contract}; do
             [ -s "$f" ] || {{ echo "ERROR: asset not produced: $f (see {log})" >&2; exit 1; }}
         done
@@ -1057,24 +1035,19 @@ rule profile_assets:
 
 
 rule profile_one:
-    """Profile ONE sample, reusing the pre-built assets.
+    """Profile one sample (one Slurm job each), reusing the pre-built assets.
 
-    Scattered because the monolithic rule was the whole wall time of a build.
-    MEASURED at 183 s median per sample (325 s max) on the 16-genome build, so
-    as one serial job 809 samples would be ~41 h; scattered at jobs:100 it is
-    ~25 min.
-
-    Every asset is passed explicitly. Omit any one and zipstrain regenerates it
-    into this sample's own run-dir -- correct, but it would re-pay the fixed
-    cost per sample and defeat the point.
+    Every asset is passed explicitly; omit one and zipstrain regenerates it
+    into this sample's run-dir. --no-snvs: the per-sample SNV table is not used
+    downstream, and skipping it leaves the profile and genome_stats unchanged.
     """
     input:
-        bam      = MAPPED / "{sample}.bam",
-        bed      = ASSETS / "genomes_bed_file.bed",
-        lengths  = ASSETS / "genome_lengths.parquet",
-        null     = ASSETS / "null_model.parquet",
-        contract = ASSETS / "profiling_contract.json",
-        fai      = str(REFERENCE) + ".fai",
+        bam       = MAPPED / "{sample}.bam",
+        bed       = ASSETS / "genomes_bed_file.bed",
+        lengths   = ASSETS / "genome_lengths.parquet",
+        null      = ASSETS / "null_model.parquet",
+        contract  = ASSETS / "profiling_contract.json",
+        fai       = str(REFERENCE) + ".fai",
         reference = REFERENCE,
         stb       = STB,
     output:
@@ -1101,29 +1074,23 @@ rule profile_one:
             --genome-length-file {input.lengths} \
             --null-model         {input.null} \
             --profiling-contract {input.contract} \
+            --backend python --no-snvs --threads {threads} \
             --run-dir            {params.rundir} > {log} 2>&1
-        # zipstrain writes into a BATCH subdirectory of the run-dir
-        # (task_manager.py: batch_dir = run_dir / batch_id, e.g. batch_0), not
-        # into the run-dir itself. The old monolithic rule never noticed
-        # because it located profiles with a recursive `find`, and profile_db
-        # still does. Here the path is a declared output, so it has to be
-        # exact -- and hardcoding batch_0 would couple this rule to an internal
-        # naming detail. Find it, then move it to the declared path.
-        # -print -quit, not `| head -n 1`: head exits after one line and find
-        # takes SIGPIPE, which under `set -o pipefail` aborts this rule silently
-        # from inside the command substitution. Latent here rather than fatal,
-        # because a single sample's run-dir holds few files -- but it is the same
-        # defect that stopped the checkm2 rule dead, so it goes too.
+        # zipstrain writes <run-dir>/<sample>/<sample>_profile.parquet. The
+        # declared output is one level up: if Snakemake pre-created that folder,
+        # zipstrain would leave its results in intermediate_files/ instead.
+        # -print -quit, not `| head -n 1`: head + pipefail aborts silently.
         found=$(find {params.rundir} -name '{wildcards.sample}_profile.parquet' \
                      -not -path '*profiling_assets*' -print -quit)
         if [ -z "$found" ]; then
-            echo "ERROR: zipstrain produced no profile for {wildcards.sample}" >&2
-            echo "       (it may still have exited 0 -- see {log})" >&2
+            echo "ERROR: zipstrain produced no profile for {wildcards.sample} (see {log})" >&2
             exit 1
         fi
+        # A readable parquet schema, not a size check: a valid profile of a
+        # genome with almost no reads is tiny.
+        python -I -c "import pyarrow.parquet as pq, sys; pq.read_schema(sys.argv[1])" "$found" || {{
+            echo "ERROR: unreadable profile for {wildcards.sample}: $found" >&2; exit 1; }}
         [ "$found" = "{output.parquet}" ] || mv "$found" {output.parquet}
-        [ -s {output.parquet} ] || {{
-            echo "ERROR: empty profile for {wildcards.sample} (see {log})" >&2; exit 1; }}
         """
 
 
@@ -1160,6 +1127,27 @@ rule profile_db:
             exit 1
         fi
         echo "$n profiles -> {output.db}"
+        """
+
+
+rule profile_params:
+    """Record how the profiles were made (zipstrain version, backend, filters,
+    contract hashes), for the database manifest. Checks every profile agrees."""
+    input:
+        db = PROFILES / "profiles.csv",
+    output:
+        PROFILES / "profile_params.tsv",
+    params:
+        scripts = SCRIPTS,
+    log:
+        str(LOGS / "profile_params.log"),
+    conda:
+        ENV_ZIPSTRAIN
+    shell:
+        r"""
+        mkdir -p $(dirname {log})
+        python3 -I {params.scripts}/profile_params.py --profile-db {input.db} \
+            --backend python --snvs false --out {output} > {log} 2>&1
         """
 
 

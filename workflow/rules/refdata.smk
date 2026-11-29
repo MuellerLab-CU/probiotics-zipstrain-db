@@ -43,7 +43,7 @@ CHECKM2_INFO = REF_DB / "checkm2" / "checkm2_db_info.tsv"
 REF_LOGS = REF_DB / "logs"
 REF_BENCH = REF_DB / "benchmarks"
 
-localrules: gtdb_metadata, gtdb_reps, ncbi_genomes, reference, checkm2_db, \
+localrules: gtdb_metadata, gtdb_reps, ncbi_genomes, reference, reference_fai, checkm2_db, \
             refdata_provenance
 
 
@@ -271,4 +271,25 @@ rule bowtie2_index:
         mkdir -p $(dirname {log}) $(dirname {params.prefix})
         bowtie2-build --threads {threads} \
             {input.reference} {params.prefix} > {log} 2>&1
+        """
+
+
+rule reference_fai:
+    """samtools index of the reference, beside it in ref_db. zipstrain and
+    samtools look for <reference>.fai there; building it once here, before any
+    profiling job, avoids hundreds of jobs racing to create it."""
+    input:
+        reference = REFERENCE,
+    output:
+        fai = protected(str(REFERENCE) + ".fai"),
+    conda:
+        ENV_ZIPSTRAIN_SMK
+    benchmark:
+        str(REF_BENCH / f"reference_fai_{REF_TAG}_r{GTDB_RELEASE}.tsv"),
+    log:
+        str(REF_LOGS / f"reference_fai_{REF_TAG}_r{GTDB_RELEASE}.log"),
+    shell:
+        r"""
+        mkdir -p $(dirname {log})
+        samtools faidx {input.reference} > {log} 2>&1
         """
