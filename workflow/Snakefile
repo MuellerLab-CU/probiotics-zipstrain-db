@@ -271,18 +271,11 @@ PRESENCE = {k: float(config.get(k, d)) for k, d in (
 PRESENCE_ARGS = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in PRESENCE.items())
 
 # ---- per-species group stores -------------------------------------------
-# These are the ONLY compare in the pipeline now, and the query-time artifact.
-# Their build-time settings are frozen into each store:
-# _validate_existing_matrix_run (matrix_workflow.py:99-145) compares a later
-# run's min_cov, ani_method and `calculate` against the store's metadata and
-# RAISES on mismatch. A store built with calculate=genome_ani under the block
-# kernel can therefore never answer a query asking for max_identical_stretch,
-# and that is not recoverable without rebuilding every store -- hence
-# anchor/all.
-#
-# Membership is now every INCLUDED genome present on the group's reference,
-# not one representative per cluster. For B. longum that is ~302 members
-# (~45k within-group pairs) instead of ~240.
+# A store's min_cov, ani_method and calculate are fixed when it is built:
+# zipstrain (_validate_existing_matrix_run) refuses a later run on the store
+# with different values. A store built without max_identical_stretch can never
+# provide it without rebuilding every store, hence the anchor kernel and both
+# metrics by default.
 SPECIES_KERNEL    = config.get("species_matrix_kernel", "anchor")
 SPECIES_CALCULATE = config.get("species_calculate", "genome_ani+max_identical_stretch")
 SPECIES_BACKEND   = config.get("species_matrix_backend", "numpy")
@@ -292,7 +285,7 @@ SPECIES_MIN_MEMBERS = int(config.get("species_min_members", 2))
 # What the assembled database carries in profiles/:
 #   all             -- every included genome (~13 GB on this data)
 #   singletons_only -- only the members of groups with no store. Those groups
-#                      are typed with `--method standard`, which has no store
+#                      are typed with `--method table`, which has no store
 #                      to read from and MUST have the profile file.
 #   none            -- nothing. Only safe once it is confirmed that appending
 #                      to a store needs no pre-existing member profile.
@@ -303,31 +296,30 @@ if SHIP_PROFILES not in ("all", "singletons_only", "none"):
         f"{SHIP_PROFILES!r}.")
 
 MATRIX_BACKENDS = ("numpy", "torch", "torch-cpu", "torch-cuda", "torch-mps")
-for label, backend in (("species_matrix_backend", SPECIES_BACKEND),):
-    if backend not in MATRIX_BACKENDS:
-        raise WorkflowError(
-            f"{label} must be one of {MATRIX_BACKENDS}, got {backend!r}. "
-            f"zipstrain rejects an unknown backend, but it does so inside the "
-            f"job -- after simulation, mapping and profiling have already run.")
+if SPECIES_BACKEND not in MATRIX_BACKENDS:
+    raise WorkflowError(
+        f"species_matrix_backend must be one of {MATRIX_BACKENDS}, got "
+        f"{SPECIES_BACKEND!r}. zipstrain rejects an unknown backend, but it does "
+        f"so inside the job -- after simulation, mapping and profiling have "
+        f"already run.")
 
 # Canonical names only. zipstrain also accepts "pairwise"/"gemm" as deprecated
-# aliases, but allowing them here buys nothing and splits every downstream test
-# into two cases -- which is how the version probe below ended up with a hole.
+# aliases; allowing them here would put two names for one kernel into the
+# manifest.
 MATRIX_KERNELS = ("anchor", "block")
-for label, kernel, calc in (("species_matrix_kernel", SPECIES_KERNEL,
-                             SPECIES_CALCULATE),):
-    if kernel not in MATRIX_KERNELS:
-        raise WorkflowError(
-            f"{label} must be one of {MATRIX_KERNELS}, got {kernel!r}. "
-            f"(zipstrain's deprecated aliases 'pairwise' and 'gemm' are "
-            f"deliberately not accepted; use 'anchor'/'block'.)")
-    if kernel == "block" and calc != "genome_ani":
-        raise WorkflowError(
-            f"{label}='block' computes genome-level ANI only; set the matching "
-            f"calculate to \"genome_ani\" (got {calc!r}). The block kernel is a "
-            f"GEMM over per-position allele masks, and matrix multiplication is "
-            f"order-invariant, so max_consecutive_length cannot be recovered "
-            f"from it. IBS and gene ANI need the anchor kernel.")
+if SPECIES_KERNEL not in MATRIX_KERNELS:
+    raise WorkflowError(
+        f"species_matrix_kernel must be one of {MATRIX_KERNELS}, got "
+        f"{SPECIES_KERNEL!r}. (zipstrain's deprecated aliases 'pairwise' and "
+        f"'gemm' are deliberately not accepted; use 'anchor'/'block'.)")
+if SPECIES_KERNEL == "block" and SPECIES_CALCULATE != "genome_ani":
+    raise WorkflowError(
+        f"species_matrix_kernel='block' computes genome-level ANI only; set "
+        f"species_calculate to \"genome_ani\" (got {SPECIES_CALCULATE!r}). The "
+        f"block kernel is a matrix multiplication over per-position allele "
+        f"masks, which loses position order, so max_identical_stretch cannot be "
+        f"recovered from it. max_identical_stretch and gene_ani need the anchor "
+        f"kernel.")
 
 NAME    = config["panel_name"]
 BASE    = PANEL_DB_DIR / NAME
@@ -598,7 +590,7 @@ rule all:
 include: "rules/refdata.smk"
 
 
-# ============================================================ 1. quality QC ==
+# ======================================================= 1. quality control ==
 
 rule check_inputs:
     """Fail in seconds, before CheckM2's 12 h, if the genome folder and the
@@ -1257,7 +1249,7 @@ rule presence_exclusions:
         """
 
 
-# =============================================== 5. per-species group stores ==
+# =============================================== 4. per-species group stores ==
 
 checkpoint species_groups:
     """CHECKPOINT: one group per GTDB reference, holding every kept genome
@@ -1322,7 +1314,7 @@ def groups_with_store(wildcards=None) -> list:
     A singleton group gets none: there is no within-group pair for the
     build-time compare to produce, and rather than depend on how zipstrain
     handles a zero-pair store, typing against such a group is a single direct
-    `--method standard` comparison. species_groups.tsv records which is which
+    `--method table` comparison. species_groups.tsv records which is which
     so the typing tool reads the branch rather than inferring it.
     """
     index = (checkpoints.species_groups.get().output.index
@@ -1356,42 +1348,24 @@ def group_reference(group_id: str) -> str:
 
 
 rule species_store:
-    """Build ONE group's scoped matrix store, and its within-group matrix.
+    """Build one group's matrix store and its member-vs-member comparisons.
 
-    --scope <reference> is what makes this shippable. It reaches
-    build_matrix_hdf5(genome=scope), which keeps one whole-genome matrix per
-    genome in scope, and the store costs roughly one byte per reference
-    position per sample. Unscoped over 151 references and 809 samples that
-    measured ~250 GB; scoped to a single ~2.5 Mb reference over a few hundred
-    members it is well under a gigabyte, and the whole set is a couple of GB.
+    --scope <reference> keeps only the group's reference in the store, which
+    costs about one byte per reference position per sample. The 1.2.0 build's
+    one unscoped store (151 references, 809 samples) measured ~250 GB; the
+    19 scoped stores of this build are ~2.6 GB together.
 
-    The kernel and `calculate` are FROZEN INTO the store.
-    _validate_existing_matrix_run (matrix_workflow.py:99-145) checks a later
-    run's min_cov, ani_method/storage mode and `calculate` against the store's
-    metadata and raises on mismatch, so a store built for genome_ani under the
-    block kernel can never answer a query wanting max_identical_stretch. Built
-    with the anchor kernel and calculate=all for that reason, independent of
-    what the big all-vs-all used.
+    The settings are fixed at build time; see the store config block above.
 
-    `zipstrain compare` is used rather than `utilities build-matrix-db` so that
-    the store lands at exactly the path the query-time append expects --
-    <run-dir>/intermediate_files/matrix_db.h5 -- with zipstrain doing its own
-    profile staging. A query then runs the SAME command with a profile-db of
-    the members plus itself: run_matrix_compare diffs against the store's
-    sample list, appends only the new profile, and skips every pair that
-    already has a completion key.
+    `zipstrain compare` rather than `utilities build-matrix-db`, so the store
+    lands where a query run appends to it, <run-dir>/intermediate_files/, and
+    zipstrain stages the profiles itself. A query runs the same command with
+    the members plus itself: zipstrain appends only the new profile and
+    computes only the pairs not already in the store.
 
-    MEMBERSHIP IS NOW EVERY INCLUDED GENOME in the group, not one
-    representative per cluster. B. longum goes from ~240 members to ~302
-    (~45k within-group pairs), and pair count is quadratic, so this is the
-    rule whose cost changed most. It runs on CPU with the numpy backend: the
-    GPU was for the global all-vs-all, which no longer exists.
-
-    It also inherits that rule's node-local scratch pattern. On the global
-    compare, moving the working directory to $SLURM_SCRATCH took the run from
-    hours to 37 minutes -- the store build is many small random writes, and
-    GPFS is the wrong filesystem for them. Same shape of work here, so the
-    same treatment, with the result copied back on success.
+    Built in store_scratch_dir when one is set: the build is many small
+    writes, which a shared filesystem handles badly (1.x measured hours vs 37
+    minutes on GPFS vs $SLURM_SCRATCH), then copied back.
     """
     input:
         manifest = GROUPS / "groups" / "{group}" / "profiles.csv",
