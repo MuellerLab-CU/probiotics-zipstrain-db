@@ -61,7 +61,9 @@ GROUP_COLUMNS = ("group_id", "reference", "ref_species", "n_members", "has_store
 GENOME_COLUMNS = ("assembly_accession", "species_subsp", "strain_name",
                   "strain_name_source", "present_references", "n_present")
 # A cell that looks like a relative file path must resolve inside the database.
-PATHLIKE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+\.[A-Za-z0-9]+$")
+# Known extensions only: a DOI such as 10.5281/zenodo.123 is not a path.
+PATHLIKE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)+\.(tsv|csv|parquet|h5|duckdb|"
+                      r"fna|fa|fasta|fai|stb|bed|json|txt|gz|bt2|bt2l)$")
 
 
 class Unavailable(Exception):
@@ -292,8 +294,11 @@ def check_manifest(db: Db):
     if m.get("ship_profiles") not in (None, "all", "singletons_only", "none"):
         yield f"ship_profiles is {m['ship_profiles']!r}"
     # A published database must be rebuildable from a commit.
-    if m.get("pipeline_commit", "").endswith("-dirty"):
-        yield f"pipeline_commit {m['pipeline_commit']} had uncommitted changes"
+    commit = m.get("pipeline_commit", "")
+    if commit.endswith("-dirty"):
+        yield f"pipeline_commit {commit} had uncommitted changes"
+    elif commit and not re.fullmatch(r"[0-9a-f]{40}", commit):
+        yield f"pipeline_commit {commit!r} is not a git commit"
     for key in PATH_KEYS:
         value = m.get(key, "")
         if value and not (db.root / value).resolve().is_relative_to(db.root):
@@ -433,6 +438,12 @@ def check_contract(db: Db):
             yield f"{target} is missing"
         elif sha256(file) != contract[key]:
             yield f"{file.relative_to(db.root)} is not the file the profiles were made with"
+    # The reference download's record, carried into the manifest.
+    for key, target in (("reference_fasta_sha256", "reference_fasta"),
+                        ("reference_stb_sha256", "reference_stb")):
+        stated = db.manifest.get(key)
+        if stated and sha256(db.named(target)) != stated:
+            yield f"{target} does not match {key} from the reference download"
     # gene_hash is "NA" when no gene file is given; nothing ships to check it against.
     if contract.get("gene_hash") not in ("NA",):
         yield f"gene_hash is {contract.get('gene_hash')!r}; this check expects NA"

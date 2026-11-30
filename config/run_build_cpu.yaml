@@ -113,6 +113,9 @@ store_scratch_min_gb: 4
 
 # ---- 7. the database ------------------------------------------------------
 build_database: true
+# The database folder and archive are <database_name>-v<database_version>.
+database_name: "bifido-db"
+database_version: "1.0.2"
 # What the database ships in profiles/:
 #   singletons_only  only members of groups without a store (typed by direct
 #                    comparison, so they need their profile)

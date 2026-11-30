@@ -288,8 +288,8 @@ SPECIES_MIN_MEMBERS = int(config.get("species_min_members", 2))
 #   singletons_only -- only the members of groups with no store. Those groups
 #                      are typed with `--method table`, which has no store
 #                      to read from and MUST have the profile file.
-#   none            -- nothing. Only safe once it is confirmed that appending
-#                      to a store needs no pre-existing member profile.
+#   none            -- the same as singletons_only: those can never be left
+#                      out. Appending a query to a store reads only the store.
 SHIP_PROFILES = str(config.get("ship_profiles", "singletons_only")).lower()
 if SHIP_PROFILES not in ("all", "singletons_only", "none"):
     raise WorkflowError(
@@ -331,6 +331,28 @@ SEEDS   = as_csv(config.get("build_seed"), "1")
 # no reason to put sequencer noise into its catalogue entry.
 ERRFREE = bool(config.get("error_free", True))
 DO_DB   = bool(config.get("build_database", False))
+DB_NAME    = config.get("database_name", "bifido-db")
+DB_VERSION = str(config.get("database_version", "0.0.0"))
+
+
+def _pipeline_commit() -> str:
+    """The commit this build runs, with -dirty if tracked files differ from it:
+    a published database must be rebuildable from its commit (dbcheck refuses
+    -dirty). As a param, a new commit reassembles the database."""
+    import subprocess
+    repo = str(Path(workflow.basedir).parent)
+    try:
+        head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", repo, "status", "--porcelain",
+                                "--untracked-files=no"],
+                               capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return head + ("-dirty" if dirty else "")
+
+
+PIPELINE_COMMIT = _pipeline_commit()
 
 # Read simulation. These shape every alignment and profile, so they are config
 # (and go into the database manifest) rather than script defaults.
@@ -357,7 +379,9 @@ ASSETS     = ASSETS_RUN / "profiling_assets"
 COMPARE  = BASE / "compare"
 ANALYSIS = BASE / "analysis"      # genome stats and presence exclusions
 GROUPS   = BASE / "species_groups"
-DB       = BASE / "database"      # the shippable panel
+DB_DIR   = BASE / "database"
+DB       = DB_DIR / f"{DB_NAME}-v{DB_VERSION}"   # the shippable database
+DB_ARCHIVE = DB_DIR / f"{DB_NAME}-v{DB_VERSION}.tar.gz"
 RESULTS  = BASE / "results"
 LOGS     = BASE / "logs"
 BENCH    = BASE / "benchmarks"    # per-job resource use, written by Snakemake
@@ -552,7 +576,7 @@ def final_outputs():
             ANALYSIS / "double_mapping_report.tsv",
             GROUPS / "store_params.tsv"]
     if DO_DB:
-        out += [DB / "manifest.tsv", BASE / "dbcheck.txt"]
+        out += [BASE / "dbcheck.txt", DB_ARCHIVE, DB_DIR / "SHA256SUMS"]
     return out
 
 
@@ -980,6 +1004,7 @@ rule profile_assets:
         lengths  = ASSETS / "genome_lengths.parquet",
         null     = ASSETS / "null_model.parquet",
         contract = ASSETS / "profiling_contract.json",
+        genes    = ASSETS / "gene_info.parquet",
     params:
         out = ASSETS,
     benchmark:
@@ -1507,63 +1532,41 @@ rule store_params:
 
 
 rule database:
-    """Assemble the shippable database.
+    """Assemble the shippable database; see scripts/assemble_database.py.
 
-    WHAT SHIPS, and why each piece is needed to type a new sample:
-      reference/   the FASTA, STB and bowtie2 index -- a query must be mapped
-                   against the SAME reference, or its profile is not comparable
-      assets/      bed, genome lengths, null model, profiling contract -- so a
-                   query is profiled with the same contract, and without
-                   re-paying the fixed asset cost
-      profiles/    per ship_profiles: all | singletons_only | none.
-                   A single-member group has no store, so typing against it is
-                   a direct `--method standard` comparison that MUST read the
-                   member's profile -- those can never be omitted. Whether the
-                   stored groups' profiles are needed depends on whether
-                   appending to a store reads them; until that is confirmed,
-                   singletons_only is the smallest safe setting.
-      stores/      one scoped matrix store per group -- the fast path
-      tables/      species_groups, the exclusion record and the double-mapping
-                   report. No representatives or cluster_synonyms: there is no
-                   dereplication, so every included genome is in its group
-                   directly and nothing stands in for anything else.
-
-    matrix_profiles/ is DELETED from each shipped store. _stage_profiles
-    (matrix_workflow.py:176) wipes and repopulates that directory on every
-    append, so it is transient; what it holds here are symlinks into this
-    machine's scratch, which on a user's machine would be dangling links that
-    look like a corrupt store.
+    Takes every file it ships as an input, so it reruns when any of them
+    changes, and writes the whole folder, so a rerun starts from nothing.
     """
     input:
-        stores   = agg_group_stores,
-        index    = GROUP_INDEX,
-        excl     = ANALYSIS / "presence_exclusions.tsv",
-        doubles  = ANALYSIS / "double_mapping_report.tsv",
-        universe = TYPING_META,
-        db       = PROFILES / "profiles.csv",
-        panel    = BASE / "manifest.tsv",
-        reference = REFERENCE,
-        stb      = STB,
-        bed      = ASSETS / "genomes_bed_file.bed",
-        lengths  = ASSETS / "genome_lengths.parquet",
-        null     = ASSETS / "null_model.parquet",
-        contract = ASSETS / "profiling_contract.json",
+        unpack(agg_group_store_files),
+        index      = GROUP_INDEX,
+        typing     = TYPING_META,
+        panel      = lambda w: genome_list_path(w),
+        excl       = ANALYSIS / "presence_exclusions.tsv",
+        doubles    = ANALYSIS / "double_mapping_report.tsv",
+        db         = PROFILES / "profiles.csv",
+        reference  = REFERENCE,
+        stb        = STB,
+        idx        = multiext(str(BT2_PREFIX), *BT2_EXT),
+        assets     = [ASSETS / f for f in ("genomes_bed_file.bed", "genome_lengths.parquet",
+                      "null_model.parquet", "gene_info.parquet", "profiling_contract.json")],
+        refdata    = REF_PROVENANCE,
+        mapping    = MAPPED / "mapping_params.tsv",
+        simulation = FASTQ / "simulation_params.tsv",
+        profile    = PROFILES / "profile_params.tsv",
+        store      = GROUPS / "store_params.tsv",
     output:
-        manifest = DB / "manifest.tsv",
-        profiles = DB / "profiles.csv",
+        db = directory(DB),
     params:
-        dbdir   = DB,
-        stores  = GROUPS / "stores",
-        bt2     = BT2_PREFIX,
         scripts = SCRIPTS,
+        stores  = GROUPS / "stores",
+        assets  = ASSETS,
+        bt2     = BT2_PREFIX,
+        name    = DB_NAME,
+        version = DB_VERSION,
+        commit  = PIPELINE_COMMIT,
+        qc      = str(RUN_QC).lower(),
         ship    = SHIP_PROFILES,
-        # dereplicated / ship_profiles / n_genomes are written by
-        # assemble_database from its OWN arguments -- repeating them here put
-        # duplicate keys in the manifest.
-        extra   = (f"store_compare_kernel={SPECIES_KERNEL} "
-                   f"store_calculate={SPECIES_CALCULATE} "
-                   f"store_min_cov={MIN_COV} "
-                   f"store_ani_method={ANI_METHOD}"),
     benchmark:
         str(BENCH / "database.tsv"),
     log:
@@ -1572,21 +1575,30 @@ rule database:
         ENV_ZIPSTRAIN
     shell:
         r"""
-        mkdir -p $(dirname {log}) {params.dbdir}
+        mkdir -p $(dirname {log})
         python3 -I {params.scripts}/assemble_database.py \
-            --out-dir         {params.dbdir} \
-            --reference       {input.reference} \
-            --stb             {input.stb} \
-            --bowtie2-prefix  {params.bt2} \
-            --assets          {input.bed} {input.lengths} {input.null} {input.contract} \
-            --tables          {input.excl} {input.doubles} {input.universe} {input.index} \
-            --universe        {input.universe} \
-            --group-index     {input.index} \
-            --ship-profiles   {params.ship} \
-            --profile-db      {input.db} \
-            --stores-dir      {params.stores} \
-            --panel-manifest  {input.panel} \
-            --extra           {params.extra} 2>&1 | tee {log}
+            --out-dir           {output.db} \
+            --database-name     {params.name} \
+            --version           {params.version} \
+            --pipeline-commit   {params.commit} \
+            --checkm2-applied   {params.qc} \
+            --reference         {input.reference} \
+            --stb               {input.stb} \
+            --bowtie2-prefix    {params.bt2} \
+            --assets-dir        {params.assets} \
+            --group-index       {input.index} \
+            --typing-meta       {input.typing} \
+            --panel-meta        {input.panel} \
+            --exclusions        {input.excl} \
+            --double-mapping    {input.doubles} \
+            --profile-db        {input.db} \
+            --stores-dir        {params.stores} \
+            --ship-profiles     {params.ship} \
+            --refdata-params    {input.refdata} \
+            --mapping-params    {input.mapping} \
+            --simulation-params {input.simulation} \
+            --profile-params    {input.profile} \
+            --store-params      {input.store} 2>&1 | tee {log}
         """
 
 
@@ -1599,7 +1611,7 @@ rule dbcheck:
     the build directory and the build account.
     """
     input:
-        manifest = DB / "manifest.tsv",
+        db = DB,
     output:
         report = BASE / "dbcheck.txt",
     params:
@@ -1624,6 +1636,28 @@ rule dbcheck:
             echo "ERROR: the database does not conform; see {log}" >&2
             exit 1
         fi
+        """
+
+
+rule archive:
+    """Pack the checked database for publishing, with SHA256SUMS beside it.
+    Uploading is a separate, deliberate step."""
+    input:
+        report = BASE / "dbcheck.txt",
+        db     = DB,
+    output:
+        archive = DB_ARCHIVE,
+        sums    = DB_DIR / "SHA256SUMS",
+    params:
+        scripts = SCRIPTS,
+    log:
+        str(LOGS / "archive.log"),
+    conda:
+        ENV_ZIPSTRAIN
+    shell:
+        r"""
+        python3 -I {params.scripts}/archive_database.py {input.db} {output.archive} \
+            {output.sums} 2>&1 | tee {log}
         """
 
 
