@@ -330,7 +330,6 @@ SEEDS   = as_csv(config.get("build_seed"), "1")
 # Error-free by default: the genome's sequence is known exactly, so there is
 # no reason to put sequencer noise into its catalogue entry.
 ERRFREE = bool(config.get("error_free", True))
-DO_DB   = bool(config.get("build_database", False))
 DB_NAME    = config.get("database_name", "bifido-db")
 DB_VERSION = str(config.get("database_version", "0.0.0"))
 
@@ -574,9 +573,8 @@ def final_outputs():
     # and should never be skipped as "not required by anything".
     out += [ANALYSIS / "presence_exclusions.tsv",
             ANALYSIS / "double_mapping_report.tsv",
-            GROUPS / "store_params.tsv"]
-    if DO_DB:
-        out += [BASE / "dbcheck.txt", DB_ARCHIVE, DB_DIR / "SHA256SUMS"]
+            GROUPS / "store_params.tsv",
+            BASE / "dbcheck.txt", DB_ARCHIVE, DB_DIR / "SHA256SUMS"]
     return out
 
 

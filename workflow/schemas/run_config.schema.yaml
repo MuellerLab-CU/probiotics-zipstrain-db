@@ -79,7 +79,6 @@ properties:
   store_scratch_min_gb:    {type: number, minimum: 0}
 
   # ---- 7. the database ----
-  build_database: {type: boolean}
   database_name:    {type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$"}
   database_version: {type: string, pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"}
   ship_profiles:  {enum: [all, singletons_only, none]}

@@ -112,7 +112,6 @@ store_scratch_dir: "$SLURM_SCRATCH"
 store_scratch_min_gb: 4
 
 # ---- 7. the database ------------------------------------------------------
-build_database: true
 # The database folder and archive are <database_name>-v<database_version>.
 database_name: "bifido-db"
 database_version: "1.0.2"
