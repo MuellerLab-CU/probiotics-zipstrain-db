@@ -36,6 +36,7 @@
 
 import csv
 import hashlib
+import os
 import re
 import shlex
 import sys
@@ -551,7 +552,7 @@ def final_outputs():
             ANALYSIS / "double_mapping_report.tsv",
             GROUPS / "store_params.tsv"]
     if DO_DB:
-        out.append(DB / "manifest.tsv")
+        out += [DB / "manifest.tsv", BASE / "dbcheck.txt"]
     return out
 
 
@@ -578,7 +579,7 @@ wildcard_constraints:
 # Running any of those on a login node is antisocial at best and OOM-killed by
 # the node's cgroup at worst. They are ordinary Slurm jobs with real memory.
 localrules: all, check_inputs, merge_reads, simulation_params, mapping_params, profile_params, profile_db, manifest, \
-            qc_preprocess, presence_exclusions, species_groups, store_params
+            qc_preprocess, presence_exclusions, species_groups, store_params, dbcheck
 
 
 rule all:
@@ -1586,6 +1587,43 @@ rule database:
             --stores-dir      {params.stores} \
             --panel-manifest  {input.panel} \
             --extra           {params.extra} 2>&1 | tee {log}
+        """
+
+
+rule dbcheck:
+    """Prove the assembled database conforms before it can be published: a
+    published Zenodo record cannot be deleted. See scripts/dbcheck.py.
+
+    The report goes beside the database, not into it, and is written only
+    when every check passes. --forbid lists what must appear nowhere inside:
+    the build directory and the build account.
+    """
+    input:
+        manifest = DB / "manifest.tsv",
+    output:
+        report = BASE / "dbcheck.txt",
+    params:
+        root    = DB,
+        scripts = SCRIPTS,
+        build   = str(PANEL_DB_DIR.resolve()),
+        account = os.environ.get("USER", ""),
+    log:
+        str(LOGS / "dbcheck.log"),
+    conda:
+        ENV_ZIPSTRAIN
+    shell:
+        r"""
+        mkdir -p $(dirname {log})
+        zv=$(python -c 'from importlib.metadata import version; print(version("zipstrain"))')
+        if python3 -I {params.scripts}/dbcheck.py {params.root} --expect-zipstrain "$zv" \
+                --forbid {params.build:q} --forbid {params.account:q} > {log} 2>&1; then
+            cp {log} {output.report}
+            cat {log}
+        else
+            cat {log} >&2
+            echo "ERROR: the database does not conform; see {log}" >&2
+            exit 1
+        fi
         """
 
 
