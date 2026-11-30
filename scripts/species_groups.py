@@ -145,12 +145,10 @@ def main() -> None:
 
     no_group = sorted(set(universe_accs) - set(sub["accession"].astype(str)))
     if no_group:
-        # Should be empty: the universe already had the no-presence genomes
-        # removed. A non-empty list means the universe and the present table
-        # came from different runs.
-        print(f"  NOTE  {len(no_group)} included genome(s) have no present "
-              f"reference and so belong to no group: {no_group[:5]}",
-              file=sys.stderr)
+        # The universe already had the no-presence genomes removed, so these
+        # mean the universe and the present table came from different runs.
+        sys.exit(f"ERROR: {len(no_group)} included genome(s) have no present "
+                 f"reference and so belong to no group: {no_group[:5]}")
 
     species_col = "ref_species" if "ref_species" in sub.columns else None
     groups_dir = args.out_dir / "groups"
@@ -181,7 +179,8 @@ def main() -> None:
             "n_members": len(members),
             "has_store": has_store,
             "within_group_pairs": len(members) * (len(members) - 1) // 2,
-            "profiles_csv": str(manifest),
+            # Relative to this table, so it names no build path.
+            "profiles_csv": str(manifest.relative_to(args.out_dir)),
             "members": ";".join(members["accession"].astype(str)),
             "member_samples": ";".join(members["sample"].astype(str)),
         })

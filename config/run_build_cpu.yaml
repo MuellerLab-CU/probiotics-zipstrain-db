@@ -72,6 +72,17 @@ samtools_view_flags: "-F 4"
 
 # ---- 4. profiling ---------------------------------------------------------
 profile_threads: 8
+# zipstrain's present/absent call for each reference, made at profile time;
+# these are zipstrain 2.0.0's defaults. A reference is present when its
+# breadth-expected-breadth ratio (BER) exceeds presence_ber and its mean
+# coverage is at least presence_min_coverage; at or below
+# presence_min_cov_use_fug coverage, the FUG uniformity test must pass too.
+# These calls decide group membership and the exclusions, and changing them
+# re-profiles every genome.
+presence_ber: 0.5
+presence_fug: 1.0
+presence_min_cov_use_fug: 2.0
+presence_min_coverage: 0.1
 
 # ---- 5. presence rules ----------------------------------------------------
 # GTDB is used as downloaded: references no probiotic maps to on its own (e.g.

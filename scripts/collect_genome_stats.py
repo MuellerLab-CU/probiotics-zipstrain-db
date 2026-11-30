@@ -7,12 +7,12 @@ genomes, apply a threshold, or call anything a duplicate. It assembles the
 substrate so those stay analysis choices made against the data, not choices
 baked into extraction. There is no "best" column and no rank column.
 
-INPUT.  `zipstrain profile` writes <sample>_genome_stats.parquet next to the
-profile parquet, inside a batch subdirectory of the per-sample run-dir. The
-pipeline's profile_one rule moves only <sample>_profile.parquet to its declared
-output, so the stats files are still wherever zipstrain left them -- which is
-why this discovers them by rglob rather than assuming a layout (the same reason
-profile_one itself uses `find`).
+INPUT.  profiles.csv. Each profile's genome_stats is the file beside it,
+<sample>_genome_stats.parquet, which profile_one declares as an output. Only
+those files are read: nothing is searched for, so a stray copy under profiles/
+cannot enter the table. A missing, unreadable or empty one is an error, and so
+is an accession with more than one sample or a sample with a reference twice --
+a duplicate row would make one reference look like a double mapping.
 
 SAMPLE NAMES.  Pipeline samples are named <accession>__s<seed>__d<depth>, with
 the accession's version dot flattened to an underscore:
@@ -137,22 +137,18 @@ def parse_sample(sample: str, pattern: re.Pattern, fix_dot: bool) -> dict[str, o
     return out
 
 
-def discover(profiles_dir: pathlib.Path, pattern: str) -> dict[str, pathlib.Path]:
-    """Map sample name -> stats file, shallowest path per sample.
-
-    A sample can legitimately appear twice: zipstrain's own reorganisation lifts
-    files out of batch subdirectories, which can leave a copy at two depths.
-    Shallowest wins. Anything under profiling_assets is skipped -- those are
-    shared assets, not a sample's output.
-    """
-    suffix = pattern.lstrip("*")
+def stats_from_profile_db(profile_db: pathlib.Path, suffix: str) -> dict[str, pathlib.Path]:
+    """Map sample name -> its stats file, the one beside its profile."""
+    import csv
     found: dict[str, pathlib.Path] = {}
-    for path in sorted(profiles_dir.rglob(pattern)):
-        if "profiling_assets" in path.parts:
-            continue
-        sample = path.name[: -len(suffix)] if suffix and path.name.endswith(suffix) else path.stem
-        prev = found.get(sample)
-        if prev is None or len(path.parts) < len(prev.parts):
+    with open(profile_db, newline="") as fh:
+        for row in csv.DictReader(fh):
+            sample, loc = row["profile_name"], pathlib.Path(row["profile_location"])
+            if sample in found:
+                sys.exit(f"ERROR: {sample} is listed twice in {profile_db}")
+            path = loc.with_name(f"{sample}{suffix}")
+            if not path.is_file():
+                sys.exit(f"ERROR: no {path.name} beside {loc}")
             found[sample] = path
     return found
 
@@ -211,8 +207,8 @@ def read_parallel(
                 )
             )
 
-    for line in skipped:
-        print(f"  WARN  skipped {line}", file=sys.stderr)
+    if skipped:
+        sys.exit("ERROR: unusable genome_stats file(s):\n  " + "\n  ".join(sorted(skipped)))
     if not frames:
         sys.exit("ERROR: no readable genome_stats files found.")
 
@@ -393,13 +389,12 @@ def annotate(
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--profiles-dir", type=pathlib.Path, required=True,
-                   help="PROFILES directory to search recursively.")
+    p.add_argument("--profile-db", type=pathlib.Path, required=True,
+                   help="profiles.csv; each profile's stats file sits beside it.")
     p.add_argument("--out", type=pathlib.Path, required=True,
                    help="Output path; .parquet and .tsv are both written from its stem.")
-    p.add_argument("--pattern", default="*_genome_stats.parquet",
-                   help="Stats filename glob (default: %(default)s). Use "
-                        "'*_gene_stats.parquet' for the gene-level table.")
+    p.add_argument("--suffix", default="_genome_stats.parquet",
+                   help="Stats filename suffix (default: %(default)s).")
 
     p.add_argument("--jobs", "-j", type=int, default=min(8, (os.cpu_count() or 2)),
                    help="Parallel readers (default: %(default)s).")
@@ -440,8 +435,8 @@ def main() -> None:
                         "'sample' carries the __s__d suffix and would match nothing).")
     args = p.parse_args()
 
-    if not args.profiles_dir.is_dir():
-        sys.exit(f"ERROR: not a directory: {args.profiles_dir}")
+    if not args.profile_db.is_file():
+        sys.exit(f"ERROR: not a file: {args.profile_db}")
     if args.jobs < 1:
         sys.exit("ERROR: --jobs must be >= 1")
     try:
@@ -450,10 +445,9 @@ def main() -> None:
         sys.exit(f"ERROR: bad --sample-regex: {exc}")
     fix_dot = not args.no_version_dot
 
-    print(f"scanning {args.profiles_dir} for {args.pattern}")
-    stats_files = discover(args.profiles_dir, args.pattern)
+    stats_files = stats_from_profile_db(args.profile_db, args.suffix)
     if not stats_files:
-        sys.exit(f"ERROR: no files matching {args.pattern} under {args.profiles_dir}")
+        sys.exit(f"ERROR: {args.profile_db} lists no profiles")
     print(f"  found {len(stats_files)} sample(s); reading with {args.jobs} "
           f"{args.executor} worker(s)")
 
@@ -475,8 +469,18 @@ def main() -> None:
     unparsed = long.filter(pl.col("accession").is_null()).select("sample").unique()
     if unparsed.height:
         names = unparsed.head(5).to_series().to_list()
-        print(f"  WARN  {unparsed.height} sample name(s) did not match --sample-regex "
-              f"and have a null accession: {names}", file=sys.stderr)
+        sys.exit(f"ERROR: {unparsed.height} sample name(s) did not match "
+                 f"--sample-regex, so their accession is unknown: {names}")
+    multi = (long.group_by("accession").agg(pl.col("sample").n_unique().alias("n"))
+                 .filter(pl.col("n") > 1))
+    if multi.height:
+        sys.exit(f"ERROR: {multi.height} accession(s) have more than one sample, e.g. "
+                 f"{multi.head(5)['accession'].to_list()}. Presence is decided per "
+                 f"accession, so each must have exactly one sample.")
+    dup = long.group_by(["sample", "genome"]).len().filter(pl.col("len") > 1)
+    if dup.height:
+        sys.exit(f"ERROR: {dup.height} sample x reference pair(s) appear more than "
+                 f"once, e.g. {dup.head(5).rows()}")
 
     if "seed" in long.columns:
         seeds = sorted(x for x in long.select("seed").unique().to_series().to_list()

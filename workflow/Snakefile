@@ -264,6 +264,14 @@ if RUN_QC:
 # all. See presence_exclusions.py.
 PRESENCE_MIN_BREADTH = float(config.get("presence_min_breadth", 0.0))
 
+# zipstrain's presence call, made at profile time. The defaults are zipstrain
+# 2.0.0's own; they are passed explicitly so the values used are the config's,
+# and recorded in profile_params.tsv (zipstrain does not record them).
+PRESENCE = {k: float(config.get(k, d)) for k, d in (
+    ("presence_ber", 0.5), ("presence_fug", 1.0),
+    ("presence_min_cov_use_fug", 2.0), ("presence_min_coverage", 0.1))}
+PRESENCE_ARGS = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in PRESENCE.items())
+
 # Metadata tables. The taxonomy one is optional (it only annotates the stats
 # table); the sample one is the genome universe, and under RUN_QC it is produced
 # by the checkpoint rather than configured.
@@ -503,6 +511,11 @@ def agg_shards(wildcards):
 
 def agg_profiles(wildcards):
     return expand(str(PROFILES / "{sample}" / "{sample}_profile.parquet"),
+                  sample=all_samples(wildcards))
+
+
+def agg_genome_stats(wildcards):
+    return expand(str(PROFILES / "{sample}" / "{sample}_genome_stats.parquet"),
                   sample=all_samples(wildcards))
 
 
@@ -1024,8 +1037,10 @@ rule profile_one:
         stb       = STB,
     output:
         parquet = PROFILES / "{sample}" / "{sample}_profile.parquet",
+        stats   = PROFILES / "{sample}" / "{sample}_genome_stats.parquet",
     params:
-        rundir = lambda w: PROFILES / w.sample,
+        rundir   = lambda w: PROFILES / w.sample,
+        presence = PRESENCE_ARGS,
     threads: int(config.get("profile_threads", 8))
     benchmark:
         str(BENCH / "profile_one" / "{sample}.tsv"),
@@ -1035,6 +1050,10 @@ rule profile_one:
         ENV_ZIPSTRAIN
     shell:
         r"""
+        # Start from an empty run-dir: Snakemake deletes only the declared
+        # outputs before a rerun, and a leftover genome_stats from an earlier
+        # attempt would otherwise sit beside the new one.
+        rm -rf {params.rundir}
         mkdir -p $(dirname {log}) {params.rundir}
         printf 'sample_name,bamfile\n%s,%s\n' "{wildcards.sample}" "$(readlink -f {input.bam})" \
             > {params.rundir}/sample.csv
@@ -1047,6 +1066,7 @@ rule profile_one:
             --null-model         {input.null} \
             --profiling-contract {input.contract} \
             --backend python --no-snvs --threads {threads} \
+            {params.presence} \
             --run-dir            {params.rundir} > {log} 2>&1
         # zipstrain writes <run-dir>/<sample>/<sample>_profile.parquet. The
         # declared output is one level up: if Snakemake pre-created that folder,
@@ -1063,6 +1083,13 @@ rule profile_one:
         python -I -c "import pyarrow.parquet as pq, sys; pq.read_schema(sys.argv[1])" "$found" || {{
             echo "ERROR: unreadable profile for {wildcards.sample}: $found" >&2; exit 1; }}
         [ "$found" = "{output.parquet}" ] || mv "$found" {output.parquet}
+        stats=$(find {params.rundir} -name '{wildcards.sample}_genome_stats.parquet' \
+                     -not -path '*profiling_assets*' -print -quit)
+        if [ -z "$stats" ]; then
+            echo "ERROR: zipstrain produced no genome_stats for {wildcards.sample} (see {log})" >&2
+            exit 1
+        fi
+        [ "$stats" = "{output.stats}" ] || mv "$stats" {output.stats}
         """
 
 
@@ -1076,31 +1103,19 @@ rule profile_db:
         parquets = agg_profiles,
     output:
         db = PROFILES / "profiles.csv",
-    params:
-        profiles = PROFILES,
     benchmark:
         str(BENCH / "profile_db.tsv"),
-    shell:
-        # A `find` that matches nothing still writes a header-only CSV, so the
-        # count check below is what fails the rule; without it every later
-        # rule runs on an empty profile set.
-        r"""
-        set -euo pipefail
-        {{
-          echo "profile_name,profile_location"
-          find {params.profiles} -name '*_profile.parquet' \
-               -not -path '*profiling_assets*' | sort \
-          | while read -r p; do
-              printf '%s,%s\n' "$(basename "$p" _profile.parquet)" "$(readlink -f "$p")"
-            done
-        }} > {output.db}
-        n=$(( $(wc -l < {output.db}) - 1 ))
-        if [ "$n" -eq 0 ]; then
-            echo "ERROR: no *_profile.parquet under {params.profiles}" >&2
-            exit 1
-        fi
-        echo "$n profiles -> {output.db}"
-        """
+    run:
+        # Written from the declared inputs, not by searching profiles/: a stray
+        # parquet there (a test run, a copy) must not become a sample.
+        rows = sorted((Path(f).name.removesuffix("_profile.parquet"),
+                       str(Path(f).resolve())) for f in input.parquets)
+        if not rows:
+            raise ValueError("no profiles")
+        with open(output.db, "w") as fh:
+            fh.write("profile_name,profile_location\n")
+            fh.writelines(f"{n},{loc}\n" for n, loc in rows)
+        print(f"{len(rows)} profiles -> {output.db}")
 
 
 rule profile_params:
@@ -1111,7 +1126,8 @@ rule profile_params:
     output:
         PROFILES / "profile_params.tsv",
     params:
-        scripts = SCRIPTS,
+        scripts  = SCRIPTS,
+        presence = PRESENCE_ARGS,
     log:
         str(LOGS / "profile_params.log"),
     conda:
@@ -1120,7 +1136,8 @@ rule profile_params:
         r"""
         mkdir -p $(dirname {log})
         python3 -I {params.scripts}/profile_params.py --profile-db {input.db} \
-            --backend python --snvs false --out {output} > {log} 2>&1
+            --backend python --snvs false {params.presence} \
+            --out {output} > {log} 2>&1
         """
 
 
@@ -1178,21 +1195,16 @@ rule manifest:
 # ================================================ 3. mapping stats and rules ==
 
 rule genome_stats_long:
-    """Gather every per-sample genome_stats table into one long table.
-
-    zipstrain writes <sample>_genome_stats.parquet beside the profile parquet
-    inside a batch subdirectory, and profile_one moves only the profile to its
-    declared output -- so the stats files are still wherever zipstrain left
-    them, which is why the collector discovers them by rglob.
-    """
+    """Gather every per-sample genome_stats table into one long table: exactly
+    the files profile_one declared, one per profile in profiles.csv."""
     input:
-        db   = PROFILES / "profiles.csv",
-        meta = SAMPLE_METADATA if SAMPLE_METADATA else [],
+        db    = PROFILES / "profiles.csv",
+        stats = agg_genome_stats,
+        meta  = SAMPLE_METADATA if SAMPLE_METADATA else [],
     output:
         parquet = ANALYSIS / "genome_stats_long.parquet",
         tsv     = ANALYSIS / "genome_stats_long.tsv",
     params:
-        profiles = PROFILES,
         scripts  = SCRIPTS,
         stem     = lambda w, output: str(Path(output.parquet).with_suffix("")),
         taxarg   = (f"--gtdb-taxonomy {GTDB_TAXONOMY}" if GTDB_TAXONOMY else ""),
@@ -1208,7 +1220,7 @@ rule genome_stats_long:
         r"""
         mkdir -p $(dirname {log}) $(dirname {output.parquet})
         python3 -I {params.scripts}/collect_genome_stats.py \
-            --profiles-dir {params.profiles} \
+            --profile-db   {input.db} \
             --out          {params.stem} \
             --jobs         {threads} \
             {params.taxarg} \

@@ -69,10 +69,7 @@ def read_any(path: pathlib.Path) -> pd.DataFrame:
 def write_both(df: pd.DataFrame, stem: pathlib.Path, label: str) -> None:
     stem.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(stem.with_suffix(".tsv"), sep="\t", index=False)
-    try:
-        df.to_parquet(stem.with_suffix(".parquet"), index=False)
-    except Exception as exc:                                   # noqa: BLE001
-        print(f"  (parquet skipped for {stem.name}: {exc})", file=sys.stderr)
+    df.to_parquet(stem.with_suffix(".parquet"), index=False)
     print(f"  wrote {stem.with_suffix('.tsv')}  [{label}: {len(df)} rows]")
 
 
@@ -118,6 +115,14 @@ def main() -> None:
         if col not in stats.columns:
             sys.exit(f"ERROR: {args.stats_long} has no column {col!r}.\n"
                      f"       columns: {', '.join(stats.columns)}")
+
+    # A pair seen twice would make one reference look like two present ones,
+    # and Rule B would then exclude the genome as a double mapping.
+    dup = stats.duplicated(subset=["accession", "genome"], keep=False)
+    if dup.any():
+        ex = stats.loc[dup, ["accession", "genome"]].drop_duplicates().head(5)
+        sys.exit(f"ERROR: {int(dup.sum())} row(s) repeat an accession x reference "
+                 f"pair in {args.stats_long}, e.g. {ex.values.tolist()}")
 
     seen = stats[args.presence_col].dropna().unique().tolist()
     if args.present_value not in seen:

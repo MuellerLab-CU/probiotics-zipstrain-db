@@ -4,7 +4,9 @@
 zipstrain writes its profile filters and the profiling-contract hashes into each
 profile's parquet metadata. Those are read from every profile listed in
 profiles.csv and must be identical across all of them: a set made with mixed
-settings (e.g. a partial re-run) stops here. Writes key<TAB>value rows.
+settings (e.g. a partial re-run) stops here. zipstrain does not record its
+presence thresholds, so those are taken from the arguments the profiles were
+made with. Writes key<TAB>value rows.
 """
 import argparse
 import csv
@@ -17,6 +19,8 @@ import polars as pl
 KEYS = ["zipstrain_profile_schema", "zipstrain_profile_filters",
         "zipstrain_reference_hash", "zipstrain_stb_hash",
         "zipstrain_null_model_hash", "zipstrain_gene_hash"]
+PRESENCE = ["presence_ber", "presence_fug", "presence_min_cov_use_fug",
+            "presence_min_coverage"]
 
 
 def meta(path: str) -> dict:
@@ -30,6 +34,8 @@ def main() -> None:
     p.add_argument("--profile-db", type=pathlib.Path, required=True, help="profiles.csv")
     p.add_argument("--backend", required=True)
     p.add_argument("--snvs", required=True, choices=["true", "false"])
+    for k in PRESENCE:
+        p.add_argument(f"--{k.replace('_', '-')}", type=float, required=True)
     p.add_argument("--out", type=pathlib.Path, required=True)
     a = p.parse_args()
 
@@ -50,6 +56,7 @@ def main() -> None:
             ("profiler_backend", a.backend),
             ("profile_snvs", a.snvs),
             ("n_profiles", str(len(paths))),
+            *((k, str(getattr(a, k))) for k in PRESENCE),
             *((k.removeprefix("zipstrain_"), first[k]) for k in KEYS)]
     bad = [k for k, v in rows if "\t" in v or "\n" in v]
     if bad:

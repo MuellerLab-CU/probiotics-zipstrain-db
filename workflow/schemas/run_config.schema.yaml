@@ -59,6 +59,10 @@ properties:
 
   # ---- 4. profiling ----
   profile_threads: {$ref: "#/definitions/threads"}
+  presence_ber:             {type: number, minimum: 0}
+  presence_fug:             {type: number, minimum: 0}
+  presence_min_cov_use_fug: {type: number, minimum: 0}
+  presence_min_coverage:    {type: number, minimum: 0}
 
   # ---- 5. presence rules ----
   presence_min_breadth: {type: number, minimum: 0, maximum: 1}
