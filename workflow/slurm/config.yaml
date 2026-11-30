@@ -21,6 +21,7 @@ default-resources:
   - mem_mb=8000
   - runtime=60
 
+# Overrides each rule's own threads: value, which applies to local runs only.
 set-threads:
   - checkm2=16
   - simulate=2
@@ -29,7 +30,7 @@ set-threads:
   - profile_assets=2
   - profile_one=2
   - genome_stats_long=8
-  - species_store=32
+  - species_store=2
 
 set-resources:
   # ---- reference data (bowtie2 index; the downloads are local) ----------
@@ -71,6 +72,8 @@ set-resources:
   # One job per group, sized for the largest. The v1.0.1 build (zipstrain
   # 1.2.0) took 17 min and 3.9 GB for B. longum (~300 members, ~45k pairs).
   # mem_mb stays above species_memory_limit_gb, zipstrain's own budget.
+  # 2 threads: --method matrix ignores --threads (one process plus an I/O
+  # thread); sacct showed ~0.05 cores used of 32 on this build.
   - species_store:mem_mb=16000
   - species_store:runtime=120
 

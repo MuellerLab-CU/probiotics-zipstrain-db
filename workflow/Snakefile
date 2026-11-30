@@ -538,7 +538,6 @@ BT2_DIR    = REF_DIR / "bt2"
 BT2_PREFIX = BT2_DIR / REFERENCE.name
 BT2_EXT    = (".1.bt2", ".2.bt2", ".3.bt2", ".4.bt2", ".rev.1.bt2", ".rev.2.bt2")
 
-BT2_THREADS   = int(config.get("bowtie2_threads", 8))
 BT2_EXTRA     = config.get("bowtie2_extra", "")
 SORT_THREADS  = int(config.get("samtools_sort_threads", 4))
 SORT_MEM      = config.get("samtools_sort_mem", "768M")
@@ -648,7 +647,7 @@ rule checkm2:
         ext    = CHECKM2_EXT,
         db     = CHECKM2_DB or "",
         force  = "--force" if CHECKM2_FORCE else "",
-    threads: int(config.get("checkm2_threads", 16))
+    threads: 16
     benchmark:
         str(BENCH / "checkm2.tsv"),
     log:
@@ -789,7 +788,7 @@ rule simulate:
         reads   = (f"--read-len {SIM_READ_LEN} --frag-mean {SIM_FRAG_MEAN} "
                    f"--frag-sd {SIM_FRAG_SD} --seqsys {SIM_SEQSYS}"),
         scripts = SCRIPTS,
-    threads: 8          # ART is single-threaded; these drive the ladder's pigz
+    threads: 2          # ART is single-threaded, plus one pigz -p 1 per mate
     benchmark:
         str(BENCH / "simulate" / "{acc_s}.tsv"),
     log:
@@ -914,7 +913,7 @@ rule bowtie2_map:
         view_flags   = VIEW_FLAGS,
         sort_threads = SORT_THREADS,
         sort_mem     = SORT_MEM,
-    threads: BT2_THREADS
+    threads: 8
     benchmark:
         str(BENCH / "bowtie2_map" / "{sample}.tsv"),
     log:
@@ -1031,7 +1030,7 @@ rule profile_one:
     params:
         rundir   = lambda w: PROFILES / w.sample,
         presence = PRESENCE_ARGS,
-    threads: int(config.get("profile_threads", 8))
+    threads: 2
     benchmark:
         str(BENCH / "profile_one" / "{sample}.tsv"),
     log:
@@ -1415,7 +1414,7 @@ rule species_store:
         calc   = SPECIES_CALCULATE,
         backend = SPECIES_BACKEND,
         memgb  = SPECIES_MEM_GB,
-    threads: int(config.get("species_threads", 8))
+    threads: 2
     benchmark:
         str(BENCH / "species_store" / "{group}.tsv"),
     log:

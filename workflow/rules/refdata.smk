@@ -259,7 +259,7 @@ rule bowtie2_index:
         idx = protected(multiext(str(BT2_PREFIX), *BT2_EXT)),
     params:
         prefix = BT2_PREFIX,
-    threads: int(config.get("bowtie2_build_threads", 16))
+    threads: 16
     benchmark:
         str(REF_BENCH / f"bowtie2_index_{REF_TAG}_r{GTDB_RELEASE}.tsv"),
     log:

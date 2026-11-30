@@ -34,7 +34,6 @@ properties:
 
   # ---- 1. quality control ----
   run_checkm2:       {type: boolean}
-  checkm2_threads:   {$ref: "#/definitions/threads"}
   checkm2_extension: {type: string, pattern: "^\\.[A-Za-z0-9.]+$"}
   checkm2_force:     {type: boolean}
 
@@ -50,15 +49,12 @@ properties:
     description: "an ART built-in quality profile"
 
   # ---- 3. mapping ----
-  bowtie2_build_threads: {$ref: "#/definitions/threads"}
-  bowtie2_threads:       {$ref: "#/definitions/threads"}
   bowtie2_extra:         {type: string}
   samtools_sort_threads: {$ref: "#/definitions/threads"}
   samtools_sort_mem:     {type: string, pattern: "^[0-9]+[KMG]?$"}
   samtools_view_flags:   {type: string}
 
   # ---- 4. profiling ----
-  profile_threads: {$ref: "#/definitions/threads"}
   presence_ber:             {type: number, minimum: 0}
   presence_fug:             {type: number, minimum: 0}
   presence_min_cov_use_fug: {type: number, minimum: 0}
@@ -78,7 +74,6 @@ properties:
     description: "metrics joined with '+', e.g. genome_ani+max_identical_stretch; not 'all'"
   species_matrix_backend:  {enum: [numpy, torch, torch-cpu, torch-cuda, torch-mps]}
   species_memory_limit_gb: {type: number, exclusiveMinimum: 0}
-  species_threads:         {$ref: "#/definitions/threads"}
   species_min_members:     {type: integer, minimum: 1}
   store_scratch_dir:       {type: string}
   store_scratch_min_gb:    {type: number, minimum: 0}

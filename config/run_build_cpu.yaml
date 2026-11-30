@@ -44,7 +44,6 @@ allow_missing_reference_genomes: false
 # To reuse an already-scored included_genome_meta.tsv instead, set
 # run_checkm2: false and genome_list: <path>.
 run_checkm2: true
-checkm2_threads: 16
 checkm2_extension: ".fna"       # CheckM2 cannot read gzipped FASTA
 checkm2_force: true             # it refuses to reuse an output directory
 
@@ -63,15 +62,12 @@ sim_seqsys: "HS25"
 # ---- 3. mapping -----------------------------------------------------------
 # Competitive mapping of each genome's reads to the GTDB reference. Keep -F 4
 # in samtools_view_flags: profiling expects mapped reads only.
-bowtie2_build_threads: 16
-bowtie2_threads: 8
 bowtie2_extra: ""
 samtools_sort_threads: 4
 samtools_sort_mem: "768M"
 samtools_view_flags: "-F 4"
 
 # ---- 4. profiling ---------------------------------------------------------
-profile_threads: 8
 # zipstrain's present/absent call for each reference, made at profile time;
 # these are zipstrain 2.0.0's defaults. A reference is present when its
 # breadth-expected-breadth ratio (BER) exceeds presence_ber and its mean
@@ -105,7 +101,6 @@ species_matrix_kernel: "anchor"
 species_calculate: "genome_ani+max_identical_stretch"
 species_matrix_backend: "numpy"   # CPU; the stores are small enough
 species_memory_limit_gb: 10       # zipstrain's own budget, below the job's memory
-species_threads: 32
 # A one-member group gets no store: there is no within-group pair, and typing
 # against it is a single direct comparison.
 species_min_members: 2
