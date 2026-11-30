@@ -227,8 +227,9 @@ def cmd_new_version(api: Api, args) -> None:
     if str(draft["id"]) == str(args.record) or draft.get("submitted"):
         raise Fail(f"Zenodo gave no new draft for {args.record}: {resp['links']['latest_draft']}")
     have = draft["metadata"].get("version")
-    if have not in (old, db["version"]):
-        # Someone else's draft. Ours would be at the old version (fresh) or the
+    if have not in (None, "", old, db["version"]):
+        # Someone else's draft. Ours has no version (fresh: zenodo.org does not
+        # copy it into a new version, despite the docs), the old one, or the
         # new one (an earlier run of this that stopped part way).
         raise Fail(f"an open draft {draft['id']} is at v{have}, not ours: "
                    f"finish or delete it on the website ({draft['links'].get('html')})")
