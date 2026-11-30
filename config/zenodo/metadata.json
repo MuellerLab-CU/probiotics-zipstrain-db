@@ -1,0 +1,16 @@
+{
+  "_about": "For `utils/zenodo.py new` only: the first version of a new record. Later versions copy these fields from the record. Replace every CHANGE_ME. version, publication_date and description are set by the script (description from config/zenodo/description.html). Keys starting with _ are dropped.",
+  "title": "CHANGE_ME reference database (CHANGE_ME probiotic genomes)",
+  "upload_type": "dataset",
+  "_creators": "\"Family, Given\"; affiliation and orcid are optional.",
+  "creators": [
+    {"name": "Xiao, Shaoming"}
+  ],
+  "license": "cc-by-4.0",
+  "access_right": "open",
+  "keywords": ["metagenomics", "strain-level analysis", "probiotics", "gut microbiome", "GTDB", "CHANGE_ME"],
+  "related_identifiers": [
+    {"identifier": "https://github.com/MuellerLab-CU/bifido-typer", "relation": "isSupplementTo", "resource_type": "software", "scheme": "url"},
+    {"identifier": "10.64898/2026.05.20.726564", "relation": "cites", "resource_type": "publication-preprint", "scheme": "doi"}
+  ]
+}
