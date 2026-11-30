@@ -121,3 +121,10 @@ profile must carry. zipstrain 2.0 does not read 1.x profiles or databases.
 
 The pipeline stops at the checked archive; uploading is a separate, manual
 step. To put the database on Zenodo, follow [utils/zenodo.md](utils/zenodo.md).
+
+## Acknowledgements
+
+Developed with Claude Code (Anthropic), which wrote much of the workflow, its
+checks and the Zenodo script. The author directed the design, reviewed every
+change before it was committed, and ran and checked each pipeline step on the
+full *Bifidobacterium* build (819 genomes) on CURC Alpine.
