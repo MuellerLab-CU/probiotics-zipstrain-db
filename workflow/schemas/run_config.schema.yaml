@@ -72,13 +72,16 @@ properties:
     pattern: "^(popani|conani|cosani_(0?\\.[0-9]+|1(\\.0+)?))$"
   min_cov:                 {type: integer, minimum: 1}
   species_matrix_kernel:   {enum: [anchor, block]}
-  species_calculate:       {type: string, minLength: 1}
+  species_calculate:
+    type: string
+    pattern: "^(genome_ani|max_identical_stretch|gene_ani|gene_selection)(\\+(genome_ani|max_identical_stretch|gene_ani|gene_selection))*$"
+    description: "metrics joined with '+', e.g. genome_ani+max_identical_stretch; not 'all'"
   species_matrix_backend:  {enum: [numpy, torch, torch-cpu, torch-cuda, torch-mps]}
   species_memory_limit_gb: {type: number, exclusiveMinimum: 0}
   species_threads:         {$ref: "#/definitions/threads"}
   species_min_members:     {type: integer, minimum: 1}
-  compare_scratch:         {type: boolean}
-  compare_scratch_min_gb:  {type: number, minimum: 0}
+  store_scratch_dir:       {type: string}
+  store_scratch_min_gb:    {type: number, minimum: 0}
 
   # ---- 7. the database ----
   build_database: {type: boolean}

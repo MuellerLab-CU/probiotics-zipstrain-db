@@ -101,18 +101,20 @@ presence_min_coverage: 0.1
 ani_method: "popani"
 min_cov: 5
 species_matrix_kernel: "anchor"
-species_calculate: "all"
+# Name the metrics: "all" means whatever the inputs support, which can change.
+species_calculate: "genome_ani+max_identical_stretch"
 species_matrix_backend: "numpy"   # CPU; the stores are small enough
 species_memory_limit_gb: 10       # zipstrain's own budget, below the job's memory
 species_threads: 32
 # A one-member group gets no store: there is no within-group pair, and typing
 # against it is a single direct comparison.
 species_min_members: 2
-# Build each store on node-local disk and copy it back: the store build is many
-# small random writes, which GPFS handles badly. The floor leaves room for the
-# profiles zipstrain stages beside the store.
-compare_scratch: true
-compare_scratch_min_gb: 16
+# Build each store in a node-local directory and copy it back: the build is
+# many small writes, which a shared filesystem handles badly. "" builds in
+# place, which works anywhere. An environment variable is expanded on the node
+# running the job ($SLURM_SCRATCH on CURC; $TMPDIR on many other clusters).
+store_scratch_dir: "$SLURM_SCRATCH"
+store_scratch_min_gb: 4
 
 # ---- 7. the database ------------------------------------------------------
 build_database: true

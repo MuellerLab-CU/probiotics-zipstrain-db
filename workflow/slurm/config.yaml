@@ -68,14 +68,11 @@ set-resources:
   - genome_stats_long:runtime=30
 
   # ---- 6. species-group stores --------------------------------------------
-  # One job per group. Group sizes are very uneven (B. longum ~300 members,
-  # ~45k pairs; most groups far fewer), and one entry covers them all, so this
-  # is sized for the largest. mem_mb stays well above species_memory_limit_gb
-  # (zipstrain's own budget), since the DuckDB compare store also lives in RAM.
-  # compare_scratch needs node-local disk ($SLURM_SCRATCH); add a --constraint
-  # here if not every acpu node has it.
-  - species_store:mem_mb=24000
-  - species_store:runtime=1440                             # 24 h; tighten from the benchmarks
+  # One job per group, sized for the largest. The v1.0.1 build (zipstrain
+  # 1.2.0) took 17 min and 3.9 GB for B. longum (~300 members, ~45k pairs).
+  # mem_mb stays above species_memory_limit_gb, zipstrain's own budget.
+  - species_store:mem_mb=16000
+  - species_store:runtime=120
 
   # ---- 7. the database ----------------------------------------------------
   # Not local: it copies several GB of profiles.

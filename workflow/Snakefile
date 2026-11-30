@@ -226,8 +226,12 @@ MIN_COV    = config.get("min_cov", 5)
 #     d(query, rep) <= d(query, member) + d(member, rep)
 # With a 99.999 clustering threshold the second term alone could consume the
 # whole same-strain budget.
-COMPARE_SCRATCH        = bool(config.get("compare_scratch", False))
-COMPARE_SCRATCH_MIN_GB = int(config.get("compare_scratch_min_gb", 16))
+# Optional node-local working directory for the store builds; "" builds in
+# place. Read inside the job, not passed as a param, so moving it never makes
+# Snakemake rebuild a store. May name an environment variable ($SLURM_SCRATCH,
+# $TMPDIR), expanded on the node that runs the job.
+config.setdefault("store_scratch_dir", "")
+config.setdefault("store_scratch_min_gb", 4)
 
 # ---- quality control -----------------------------------------------------
 # CheckM2 scores every candidate; qc_preprocess turns that into the tiering
@@ -280,7 +284,7 @@ PRESENCE_ARGS = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in PRESENCE.ite
 # not one representative per cluster. For B. longum that is ~302 members
 # (~45k within-group pairs) instead of ~240.
 SPECIES_KERNEL    = config.get("species_matrix_kernel", "anchor")
-SPECIES_CALCULATE = config.get("species_calculate", "all")
+SPECIES_CALCULATE = config.get("species_calculate", "genome_ani+max_identical_stretch")
 SPECIES_BACKEND   = config.get("species_matrix_backend", "numpy")
 SPECIES_MEM_GB    = config.get("species_memory_limit_gb", 16)
 SPECIES_MIN_MEMBERS = int(config.get("species_min_members", 2))
@@ -553,7 +557,8 @@ def final_outputs():
     # as unresolvable and which double mappings were kept as signatures --
     # and should never be skipped as "not required by anything".
     out += [ANALYSIS / "presence_exclusions.tsv",
-            ANALYSIS / "double_mapping_report.tsv"]
+            ANALYSIS / "double_mapping_report.tsv",
+            GROUPS / "store_params.tsv"]
     if DO_DB:
         out.append(DB / "manifest.tsv")
     return out
@@ -582,7 +587,7 @@ wildcard_constraints:
 # Running any of those on a login node is antisocial at best and OOM-killed by
 # the node's cgroup at worst. They are ordinary Slurm jobs with real memory.
 localrules: all, check_inputs, merge_reads, simulation_params, mapping_params, profile_params, profile_db, manifest, \
-            qc_preprocess, presence_exclusions, species_groups
+            qc_preprocess, presence_exclusions, species_groups, store_params
 
 
 rule all:
@@ -1272,6 +1277,7 @@ checkpoint species_groups:
         dirs  = directory(GROUPS / "groups"),
     params:
         outdir  = GROUPS,
+        stores  = GROUPS / "stores",
         scripts = SCRIPTS,
         minmem  = SPECIES_MIN_MEMBERS,
     benchmark:
@@ -1288,6 +1294,7 @@ checkpoint species_groups:
             --stats-present   {input.present} \
             --profile-db      {input.db} \
             --out-dir         {params.outdir} \
+            --stores-dir      {params.stores} \
             --min-members     {params.minmem} 2>&1 | tee {log}
         """
 
@@ -1328,6 +1335,16 @@ def groups_with_store(wildcards=None) -> list:
 def agg_group_stores(wildcards):
     return expand(str(GROUPS / "stores" / "{group}" / "all_comparisons.parquet"),
                   group=groups_with_store(wildcards))
+
+
+def group_member_profiles(wildcards) -> list:
+    """The group's member profiles, as profile_one declares them, so a store is
+    rebuilt when any member is re-profiled even if its manifest is unchanged."""
+    checkpoints.species_groups.get()
+    manifest = GROUPS / "groups" / wildcards.group / "profiles.csv"
+    with open(manifest, newline="") as fh:
+        names = [r["profile_name"] for r in csv.DictReader(fh)]
+    return [str(PROFILES / n / f"{n}_profile.parquet") for n in names]
 
 
 def group_reference(group_id: str) -> str:
@@ -1379,12 +1396,16 @@ rule species_store:
     """
     input:
         manifest = GROUPS / "groups" / "{group}" / "profiles.csv",
-        index    = GROUP_INDEX,
+        # ancient: the index is rewritten whenever any group changes; this
+        # store's own triggers are its manifest, its members and its scope.
+        index    = ancient(GROUP_INDEX),
+        members  = group_member_profiles,
         stb      = STB,
         bed      = ASSETS / "genomes_bed_file.bed",
     output:
         parquet = GROUPS / "stores" / "{group}" / "all_comparisons.parquet",
         store   = GROUPS / "stores" / "{group}" / "intermediate_files" / "matrix_db.h5",
+        compdb  = GROUPS / "stores" / "{group}" / "intermediate_files" / "matrix_compare.duckdb",
     params:
         rundir = lambda w: GROUPS / "stores" / w.group,
         scope  = lambda w: group_reference(w.group),
@@ -1394,8 +1415,6 @@ rule species_store:
         calc   = SPECIES_CALCULATE,
         backend = SPECIES_BACKEND,
         memgb  = SPECIES_MEM_GB,
-        scratch = int(COMPARE_SCRATCH),
-        min_gb  = COMPARE_SCRATCH_MIN_GB,
     threads: int(config.get("species_threads", 8))
     benchmark:
         str(BENCH / "species_store" / "{group}.tsv"),
@@ -1405,43 +1424,40 @@ rule species_store:
         ENV_ZIPSTRAIN
     shell:
         r"""
-        mkdir -p $(dirname {log}) {params.rundir}
+        # Start from an empty store folder: an old matrix_compare.duckdb left
+        # there would make zipstrain resume or append instead of building.
+        FINAL="{params.rundir}"
+        rm -rf "$FINAL"
+        mkdir -p $(dirname {log}) "$FINAL"
         n=$(( $(wc -l < {input.manifest}) - 1 ))
         echo "group {wildcards.group}: $n member(s), scope {params.scope}"
 
-        # Cap the BLAS thread pool. numpy's backend spawns one thread per
-        # physical core regardless of the Slurm allocation, which oversubscribes
-        # a shared node and is often SLOWER than the allocation's own width.
+        # numpy's BLAS otherwise starts one thread per core of the node.
         export OMP_NUM_THREADS={threads}
         export OPENBLAS_NUM_THREADS={threads}
         export MKL_NUM_THREADS={threads}
 
-        # Work on node-local disk when asked, then copy back. The store build
-        # is many small random writes; on GPFS that dominated the runtime.
-        FINAL="{params.rundir}"
         RUNDIR="$FINAL"
-        if [ "{params.scratch}" = "1" ]; then
-            # ${{SLURM_SCRATCH:-}} and not $SLURM_SCRATCH: set -u is on, and the
-            # variable is absent outside a Slurm allocation.
-            if [ -z "${{SLURM_SCRATCH:-}}" ]; then
-                echo "ERROR: compare_scratch is set but SLURM_SCRATCH is unset." >&2
-                echo "       It only exists inside a Slurm job -- run via sbatch," >&2
-                echo "       or set compare_scratch: false for a local run." >&2
+        SPEC={config[store_scratch_dir]:q}
+        if [ -n "$SPEC" ]; then
+            if ! SCR=$(eval "printf '%s' \"$SPEC\"" 2>/dev/null) || [ -z "$SCR" ] || [ ! -d "$SCR" ]; then
+                echo "ERROR: store_scratch_dir $SPEC is not an existing directory on this node." >&2
+                echo "       Set it to a directory that exists here, or to \"\" to build in place." >&2
                 exit 1
             fi
-            RUNDIR="$SLURM_SCRATCH/store_{wildcards.group}"
-            AVAIL_GB=$(df -BG --output=avail "$SLURM_SCRATCH" | tail -1 | tr -dc '0-9')
-            echo "node-local scratch: $RUNDIR  (${{AVAIL_GB}} GB free)"
-            if [ "$AVAIL_GB" -lt "{params.min_gb}" ]; then
-                echo "ERROR: only ${{AVAIL_GB}} GB free on $SLURM_SCRATCH; need" >&2
-                echo "       {params.min_gb} GB. A scoped store is well under a GB," >&2
-                echo "       but zipstrain also stages profiles there. Request a" >&2
-                echo "       node with more local disk, or lower" >&2
-                echo "       compare_scratch_min_gb." >&2
+            AVAIL_GB=$(df -Pk "$SCR" | awk 'NR==2 {{print int($4 / 1048576)}}')
+            echo "scratch: $SCR (${{AVAIL_GB}} GB free)"
+            if [ "$AVAIL_GB" -lt {config[store_scratch_min_gb]} ]; then
+                echo "ERROR: only ${{AVAIL_GB}} GB free in $SCR; store_scratch_min_gb is" >&2
+                echo "       {config[store_scratch_min_gb]}." >&2
                 exit 1
             fi
+            RUNDIR="$SCR/zipstrain_store_{wildcards.group}"
             rm -rf "$RUNDIR"
             mkdir -p "$RUNDIR"
+            # Remove the scratch copy however the job ends: a node-local disk
+            # that is not per-job is never cleaned otherwise.
+            trap 'rm -rf "$RUNDIR"' EXIT
         fi
 
         zipstrain compare \
@@ -1457,30 +1473,62 @@ rule species_store:
             --calculate      {params.calc} \
             --backend        {params.backend} \
             --memory-limit-gb {params.memgb} \
+            --threads        {threads} \
             --execution-mode local > {log} 2>&1
 
-        # Copy back BEFORE the output checks, so the checks test what actually
-        # lands in the panel rather than what exists on a scratch disk that is
-        # about to disappear with the job.
         if [ "$RUNDIR" != "$FINAL" ]; then
-            mkdir -p "$FINAL"
-            # matrix_profiles/ is deliberately not copied: zipstrain wipes and
-            # repopulates it on every append (_stage_profiles), and its entries
-            # are symlinks into this node's scratch -- they would ship as
-            # dangling links.
             cp -a "$RUNDIR"/. "$FINAL"/
-            rm -rf "$FINAL/intermediate_files/matrix_profiles"
+            rm -rf "$RUNDIR"
             echo "copied store back to $FINAL"
         fi
+        # Symlinks to the build's profiles: zipstrain re-stages them on every
+        # append, and they must not ship.
+        rm -rf "$FINAL/intermediate_files/matrix_profiles"
 
-        [ -s {output.store} ] || {{
-            echo "ERROR: no matrix store for group {wildcards.group} (see {log})" >&2
-            exit 1; }}
-        [ -e {output.parquet} ] || {{
-            echo "ERROR: no all_comparisons.parquet for group {wildcards.group}" >&2
-            echo "       (see {log})" >&2
-            exit 1; }}
+        for f in {output.store} {output.compdb} {output.parquet}; do
+            [ -s "$f" ] || {{ echo "ERROR: $f missing or empty (see {log})" >&2; exit 1; }}
+        done
         echo "store: $(du -sh {output.store} | cut -f1)"
+        """
+
+
+def agg_group_store_files(wildcards):
+    gids = groups_with_store(wildcards)
+    return {
+        "parquets": expand(str(GROUPS / "stores" / "{g}" / "all_comparisons.parquet"), g=gids),
+        "stores":   expand(str(GROUPS / "stores" / "{g}" / "intermediate_files" / "matrix_db.h5"), g=gids),
+        "compdbs":  expand(str(GROUPS / "stores" / "{g}" / "intermediate_files" / "matrix_compare.duckdb"), g=gids),
+    }
+
+
+rule store_params:
+    """Record the settings the stores were built with, read back from the
+    stores themselves, for the database manifest: a query must match them for
+    zipstrain to append to a store. Also checks each store against its group."""
+    input:
+        unpack(agg_group_store_files),
+        index = GROUP_INDEX,
+    output:
+        GROUPS / "store_params.tsv",
+    params:
+        scripts = SCRIPTS,
+        groups  = GROUPS / "groups",
+        stores  = GROUPS / "stores",
+        kernel  = SPECIES_KERNEL,
+        backend = SPECIES_BACKEND,
+        calc    = SPECIES_CALCULATE,
+        minmem  = SPECIES_MIN_MEMBERS,
+    log:
+        str(LOGS / "store_params.log"),
+    conda:
+        ENV_ZIPSTRAIN
+    shell:
+        r"""
+        mkdir -p $(dirname {log})
+        python3 -I {params.scripts}/store_params.py \
+            --index {input.index} --groups-dir {params.groups} --stores-dir {params.stores} \
+            --calculate {params.calc} --kernel {params.kernel} --backend {params.backend} \
+            --min-members {params.minmem} --out {output} 2>&1 | tee {log}
         """
 
 

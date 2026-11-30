@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import csv
 import pathlib
+import shutil
 import sys
 
 import pandas as pd
@@ -59,6 +60,9 @@ def main() -> None:
                    help="profiles.csv -- profile_name,profile_location for every "
                         "sample in the build.")
     p.add_argument("--out-dir", type=pathlib.Path, required=True)
+    p.add_argument("--stores-dir", type=pathlib.Path,
+                   help="Store folders here whose group no longer has a store "
+                        "are deleted, so a stale store cannot ship.")
     p.add_argument("--sample-key", default="assembly_accession")
     p.add_argument("--min-members", type=int, default=2,
                    help="Groups with fewer members than this get no matrix store "
@@ -154,6 +158,12 @@ def main() -> None:
     index.to_csv(index_path, sep="\t", index=False)
 
     with_store = index[index.has_store]
+    if args.stores_dir is not None and args.stores_dir.is_dir():
+        keep = set(with_store.group_id)
+        for d in sorted(args.stores_dir.iterdir()):
+            if d.is_dir() and d.name not in keep:
+                shutil.rmtree(d)
+                print(f"  removed store of a group that no longer has one: {d}")
     print(f"\ngroups: {len(index)}  ({len(with_store)} with a matrix store, "
           f"{len(index) - len(with_store)} singleton)")
     print(f"  within-group pairs to compute at build: "
