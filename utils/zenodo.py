@@ -263,7 +263,33 @@ def cmd_new_version(api: Api, args) -> None:
     if final["metadata"].get("version") != db["version"]:
         raise Fail(f"draft {did} says v{final['metadata'].get('version')}")
     print(f"\ndraft {did} holds v{db['version']}: {', '.join(sorted(held))}, md5s match")
+    review(final, old)
     finish(api, did, final, args.publish)
+
+
+def review(dep: dict, old_version: str) -> None:
+    """What the draft holds, read back: the fields copied from the previous
+    version are otherwise seen only on the website, and may need changing."""
+    m = dep["metadata"]
+    lic = m.get("license")
+    rows = [
+        ("title", m.get("title")),
+        ("version", f"{m.get('version')}          (was {old_version})"),
+        ("date", m.get("publication_date")),
+        ("creators", "; ".join(c.get("name", "?") for c in m.get("creators", []))),
+        ("license", lic.get("id") if isinstance(lic, dict) else lic),
+        ("access", m.get("access_right")),
+        ("keywords", "; ".join(m.get("keywords", []))),
+    ]
+    related = [f"{r.get('relation')} {r.get('identifier')}" for r in m.get("related_identifiers", [])]
+    rows += [("related", "\n               ".join(related) or None)]
+    files = [f"{f['filename']} ({f.get('filesize', 0) / 2**20:.0f} MiB)" if f.get("filesize", 0) >= 2**20
+             else f["filename"] for f in dep.get("files", [])]
+    rows += [("files", ", ".join(files))]
+    print("\nReview before publishing (edit any of these on the draft page):")
+    for key, value in rows:
+        print(f"  {key:12s} {value if value else '(none)'}")
+    print()
 
 
 def cmd_edit_description(api: Api, args) -> None:
