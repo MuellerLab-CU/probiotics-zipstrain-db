@@ -191,6 +191,7 @@ CHECKM2_DB     = REF_DB / "checkm2" / "CheckM2_database" / "uniref100.KO.1.dmnd"
 ENV_ZIPSTRAIN = "envs/zipstrain.yaml"
 ENV_SIMULATE  = "envs/simulate.yaml"
 ENV_CHECKM2   = "envs/checkm2.yaml"
+ENV_ARCHIVE   = "envs/archive.yaml"
 
 
 def as_csv(v, default):
@@ -380,7 +381,7 @@ ANALYSIS = BASE / "analysis"      # genome stats and presence exclusions
 GROUPS   = BASE / "species_groups"
 DB_DIR   = BASE / "database"
 DB       = DB_DIR / f"{DB_NAME}-v{DB_VERSION}"   # the shippable database
-DB_ARCHIVE = DB_DIR / f"{DB_NAME}-v{DB_VERSION}.tar.gz"
+DB_ARCHIVE = DB_DIR / f"{DB_NAME}-v{DB_VERSION}.tar.zst"   # bifido-typer reads .tar.zst only
 RESULTS  = BASE / "results"
 LOGS     = BASE / "logs"
 BENCH    = BASE / "benchmarks"    # per-job resource use, written by Snakemake
@@ -1655,12 +1656,13 @@ rule archive:
         scripts = SCRIPTS,
     log:
         str(LOGS / "archive.log"),
+    threads: 8
     conda:
-        ENV_ZIPSTRAIN
+        ENV_ARCHIVE
     shell:
         r"""
         python3 -I {params.scripts}/archive_database.py {params.db} {output.archive} \
-            {output.sums} 2>&1 | tee {log}
+            {output.sums} {threads} 2>&1 | tee {log}
         """
 
 

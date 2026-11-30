@@ -31,6 +31,7 @@ set-threads:
   - profile_one=2
   - genome_stats_long=8
   - species_store=2
+  - archive=8                      # zstd -19; the archive's bytes do not depend on this
 
 set-resources:
   # ---- reference data (bowtie2 index; the downloads are local) ----------

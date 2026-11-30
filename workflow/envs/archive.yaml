@@ -1,0 +1,6 @@
+name: pzdb-archive
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12.16
+  - zstd=1.5.7
