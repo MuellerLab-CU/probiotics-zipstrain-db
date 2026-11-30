@@ -1,108 +1,57 @@
 #!/usr/bin/env python3
 """Collect every per-sample genome_stats table into one long table, annotated
-with both taxonomies.
+with the reference's GTDB species and the genome's metadata.
 
-WHAT THIS DOES NOT DO, deliberately: it does not pick a best reference, rank
-genomes, apply a threshold, or call anything a duplicate. It assembles the
-substrate so those stay analysis choices made against the data, not choices
-baked into extraction. There is no "best" column and no rank column.
+It only assembles the table: no thresholds, no ranking, no best reference.
 
 INPUT.  profiles.csv. Each profile's genome_stats is the file beside it,
 <sample>_genome_stats.parquet, which profile_one declares as an output. Only
-those files are read: nothing is searched for, so a stray copy under profiles/
-cannot enter the table. A missing, unreadable or empty one is an error, and so
-is an accession with more than one sample or a sample with a reference twice --
-a duplicate row would make one reference look like a double mapping.
+those files are read, so a stray copy under profiles/ cannot enter the table.
+A missing, unreadable or empty file is an error, and so is an accession with
+more than one sample or a sample with a reference twice: a duplicate row would
+make one reference look like a double mapping.
 
-SAMPLE NAMES.  Pipeline samples are named <accession>__s<seed>__d<depth>, with
-the accession's version dot flattened to an underscore:
+SAMPLE NAMES.  Samples are named <accession>__s<seed>__d<depth>, with the
+accession's version dot flattened to an underscore:
 
     GCF_024341745_1__s1__d100   ->   GCF_024341745.1  seed 1  depth 100
 
-The metadata table keys on the real accession (GCF_024341745.1), so joining on
-the raw sample name matches NOTHING and yields an all-null taxonomy column
-without erroring. The name is therefore decomposed into accession/seed/depth
-and the metadata join runs on the restored accession by default.
+The metadata table keys on the real accession, so a join on the raw sample
+name would match nothing and give an all-null column without an error. The
+name is split into accession/seed/depth and the join uses the accession.
 
-COLUMNS (from zipstrain utils.get_genome_stats, SQL at utils.py:1770-1784):
-  genome              GTDB reference accession (already dotted; joins directly)
-  coverage            covered_bases / genome_length  -- MEAN DEPTH, not a fraction
+COLUMNS (zipstrain's genome_stats, plus sample/accession/seed/depth and the
+ref_* and probiotic_* annotations):
+  genome              GTDB reference accession
+  coverage            mean depth over the reference, not a fraction
   coverage_median     median per-site depth
   coverage_std        sd of per-site depth
-  breadth             total_covered_sites / genome_length -- fraction with any coverage
+  breadth             fraction of the reference with any coverage
   genome_length       reference length (bp)
-  <N>x_cov_sites      sites at >= your min_cov, so 5x_cov_sites. The evidence
-                      count popANI resolution depends on.
+  <N>x_cov_sites      sites at >= min_cov, e.g. 5x_cov_sites
   heterogeneity       fraction of covered sites carrying a minor allele
-  ber                 breadth / (1 - exp(-0.883 * coverage)); observed over
-                      EXPECTED breadth. ~1 = coverage as even as random
-                      placement predicts; << 1 = clumped into conserved
-                      regions, the spurious-mapping signature.
-  fug                 gap-uniformity statistic; compared against 0.632 (= 1-1/e,
-                      the random expectation) in zipstrain's presence call
+  ber                 breadth / (1 - exp(-0.883 * coverage)): observed over
+                      expected breadth
+  fug                 gap-uniformity statistic used in the presence call
   gap_mean, gap_std   inter-read gap statistics underlying fug
-  reads_mapped        reads assigned to this genome
-  presence            present/absent, only if the presence call has been run
-                      (cli.py:236-244 writes it back into the stats parquet)
-  reference_ani, ...  only when the profile carried a ref_base bitmask
+  reads_mapped        reads assigned to this reference
+  presence            zipstrain's present/absent call
 
-Schemas may differ between samples (presence and the reference-ANI columns are
-conditional), so files are concatenated with how="diagonal_relaxed": the union
-of columns, missing ones filled with null, rather than failing or dropping a
-column silently.
-
-CONCURRENCY.  Reads are parallel because the cost here is GPFS per-file open
-latency, not CPU: 809 opens at GPFS latency is tens of seconds serially, and
-overlapping them hides almost all of it. The default executor is a THREAD pool
--- polars' parquet reader releases the GIL, so threads get the full overlap
-without paying ~1 s of interpreter startup per worker. --executor process is
-available if you want true processes; it is slower here, not faster.
-
-Output is gathered in the parent and written once, which is atomic: no reader
-ever sees a half-written table, and a crash leaves no partial file. At this
-size (809 x ~151 = ~122k rows) that is strictly better than many workers
-contending for one handle. --stream-tsv is provided for the case where the
-table genuinely will not fit in memory (pointing this at the raw per-position
-profiles rather than the stats tables, say): workers then append to one shared
-TSV under a real lock. Note the trade -- streaming output is not atomic and a
-crash leaves a truncated file.
+Files are read on a thread pool: the cost is per-file open latency on GPFS,
+and polars releases the GIL while reading.
 """
 
 from __future__ import annotations
 
 import argparse
-import multiprocessing
 import os
 import pathlib
 import re
 import sys
-import threading
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import polars as pl
 
-
-def make_pool(executor_kind: str, jobs: int):
-    """Build the reader pool.
-
-    --executor process MUST use "spawn", not the Linux default "fork". polars
-    starts an internal rayon thread pool on first use, and forking a process
-    that already has those threads gives the child a copy of their locks in
-    whatever state they were in -- the child then blocks forever on a mutex no
-    thread of its own holds. That is not hypothetical: --stream-tsv computes a
-    union header with a ThreadPoolExecutor first, which initialises polars in
-    the parent, and with fork the subsequent pool deadlocked every time.
-
-    spawn re-imports the module per worker, so startup costs ~1 s each. That is
-    the main reason "thread" is the default: the work here is GPFS open latency,
-    which threads overlap just as well because polars releases the GIL during a
-    parquet read.
-    """
-    if executor_kind == "process":
-        return ProcessPoolExecutor(
-            max_workers=jobs, mp_context=multiprocessing.get_context("spawn")
-        )
-    return ThreadPoolExecutor(max_workers=jobs)
 
 # <accession>__s<seed>__d<depth>; accession captured lazily so the first "__s"
 # terminates it rather than a later one.
@@ -155,166 +104,49 @@ def stats_from_profile_db(profile_db: pathlib.Path, suffix: str) -> dict[str, pa
 
 # ---------------------------------------------------------------- readers
 
-def _read_one(task: tuple[str, str]) -> tuple[str, bytes | None, str | None]:
-    """Read one stats parquet; return it as Arrow IPC bytes.
-
-    IPC rather than a DataFrame because a ProcessPoolExecutor has to pickle the
-    return value, and IPC round-trips exactly while preserving the schema.
-    """
-    sample, path = task
+def _read_one(sample: str, path: pathlib.Path) -> tuple[str, pl.DataFrame | None, str | None]:
     try:
         frame = pl.read_parquet(path)
     except Exception as exc:                                   # noqa: BLE001
         return sample, None, f"unreadable ({exc})"
     if frame.height == 0:
         return sample, None, "empty"
-    import io
-    buf = io.BytesIO()
-    frame.write_ipc(buf)
-    return sample, buf.getvalue(), None
-
-
-def _ipc_to_frame(payload: bytes) -> pl.DataFrame:
-    import io
-    return pl.read_ipc(io.BytesIO(payload))
+    return sample, frame, None
 
 
 def read_parallel(
     stats_files: dict[str, pathlib.Path],
     jobs: int,
-    executor_kind: str,
     sample_re: re.Pattern,
     fix_dot: bool,
 ) -> pl.DataFrame:
-    tasks = [(s, str(p)) for s, p in sorted(stats_files.items())]
     frames: list[pl.DataFrame] = []
-    skipped: list[str] = []
-
-    with make_pool(executor_kind, jobs) as pool:
-        futures = {pool.submit(_read_one, t): t[0] for t in tasks}
+    problems: list[str] = []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(_read_one, smp, path)
+                   for smp, path in sorted(stats_files.items())]
         for fut in as_completed(futures):
-            sample, payload, problem = fut.result()
-            if problem is not None or payload is None:
-                skipped.append(f"{sample}: {problem}")
+            sample, frame, problem = fut.result()
+            if frame is None:
+                problems.append(f"{sample}: {problem}")
                 continue
             meta = parse_sample(sample, sample_re, fix_dot)
-            frames.append(
-                _ipc_to_frame(payload).with_columns(
-                    pl.lit(meta["sample"]).alias("sample"),
-                    pl.lit(meta["accession"], dtype=pl.Utf8).alias("accession"),
-                    pl.lit(meta["seed"], dtype=pl.Int64).alias("seed"),
-                    pl.lit(meta["depth"], dtype=pl.Int64).alias("depth"),
-                )
-            )
-
-    if skipped:
-        sys.exit("ERROR: unusable genome_stats file(s):\n  " + "\n  ".join(sorted(skipped)))
+            frames.append(frame.with_columns(
+                pl.lit(meta["sample"]).alias("sample"),
+                pl.lit(meta["accession"], dtype=pl.Utf8).alias("accession"),
+                pl.lit(meta["seed"], dtype=pl.Int64).alias("seed"),
+                pl.lit(meta["depth"], dtype=pl.Int64).alias("depth"),
+            ))
+    if problems:
+        sys.exit("ERROR: unusable genome_stats file(s):\n  " + "\n  ".join(sorted(problems)))
     if not frames:
-        sys.exit("ERROR: no readable genome_stats files found.")
+        sys.exit("ERROR: no genome_stats files to read.")
 
     long = pl.concat(frames, how="diagonal_relaxed")
     lead = ["sample", "accession", "seed", "depth", "genome"]
     lead = [c for c in lead if c in long.columns]
-    return long.select(lead + [c for c in long.columns if c not in lead]).sort(lead[:2] or ["sample"])
-
-
-def _schema_names(path: str) -> list[str]:
-    """Column names only -- reads the parquet footer, not the data."""
-    try:
-        return list(pl.scan_parquet(path).collect_schema().names())
-    except Exception:                                          # noqa: BLE001
-        return []
-
-
-def union_header(stats_files: dict[str, pathlib.Path], jobs: int) -> list[str]:
-    """Union of every file's columns, in first-appearance order.
-
-    Streaming needs the header on disk before any row is written, so it has to
-    be the union up front. Taking the first file's schema instead is what made
-    an earlier version drop every sample whose column set differed -- `presence`
-    exists only where the presence call was written back, so that silently lost
-    a large fraction of real runs.
-    """
-    names: list[str] = []
-    seen: set[str] = set()
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for cols in pool.map(_schema_names, [str(p) for _, p in sorted(stats_files.items())]):
-            for col in cols:
-                if col not in seen:
-                    seen.add(col)
-                    names.append(col)
-    lead = ["sample", "accession", "seed", "depth", "genome"]
-    tail = [c for c in names if c not in lead]
-    return [c for c in lead if c in names or c in ("sample", "accession", "seed", "depth")] + tail
-
-
-def stream_to_tsv(
-    stats_files: dict[str, pathlib.Path],
-    out_tsv: pathlib.Path,
-    jobs: int,
-    executor_kind: str,
-    sample_re: re.Pattern,
-    fix_dot: bool,
-) -> None:
-    """Append every sample's rows to one shared TSV under a lock.
-
-    For inputs too large to gather in memory. NOT atomic: a crash leaves a
-    truncated file. The header is the union of every file's columns, computed in
-    a footer-only pre-pass, and each frame is conformed to it -- so schema drift
-    costs nulls, never dropped samples.
-    """
-    tasks = [(s, str(p)) for s, p in sorted(stats_files.items())]
-
-    # A threading.Lock suffices, with --executor process too, because the
-    # WORKERS NEVER WRITE: they return Arrow IPC bytes and the parent does
-    # every write inside the as_completed loop. An earlier version used
-    # multiprocessing.Manager().Lock() here, which hung -- the Manager was
-    # created inline, so nothing held a reference to it, it was collected, and
-    # acquiring the resulting dead proxy blocked forever. A cross-process lock
-    # would only be needed if workers opened the output themselves, and that
-    # design is worse anyway: per-worker part files need no lock at all.
-    lock = threading.Lock()
-
-    header = union_header(stats_files, jobs)
-    print(f"  union header: {len(header)} columns")
-
-    written = 0
-    out_tsv.parent.mkdir(parents=True, exist_ok=True)
-    handle = out_tsv.open("w", encoding="utf-8")
-    handle.write("\t".join(header) + "\n")
-
-    try:
-        with make_pool(executor_kind, jobs) as pool:
-            futures = {pool.submit(_read_one, t): t[0] for t in tasks}
-            for fut in as_completed(futures):
-                sample, payload, problem = fut.result()
-                if problem is not None or payload is None:
-                    print(f"  WARN  skipped {sample}: {problem}", file=sys.stderr)
-                    continue
-                meta = parse_sample(sample, sample_re, fix_dot)
-                frame = _ipc_to_frame(payload).with_columns(
-                    pl.lit(meta["sample"]).alias("sample"),
-                    pl.lit(meta["accession"], dtype=pl.Utf8).alias("accession"),
-                    pl.lit(meta["seed"], dtype=pl.Int64).alias("seed"),
-                    pl.lit(meta["depth"], dtype=pl.Int64).alias("depth"),
-                )
-                # Conform to the union header: absent columns become nulls, and
-                # the order matches the header exactly.
-                frame = frame.with_columns(
-                    [pl.lit(None).alias(c) for c in header if c not in frame.columns]
-                ).select(header)
-                body = frame.write_csv(separator="\t", include_header=False)
-                with lock:
-                    handle.write(body)
-                    handle.flush()
-                    written += 1
-    finally:
-        handle.close()
-
-    print(f"streamed {written}/{len(tasks)} sample(s) -> {out_tsv}")
-    if written != len(tasks):
-        print(f"  WARN  {len(tasks) - written} sample(s) did not reach the file",
-              file=sys.stderr)
+    return long.select(lead + [c for c in long.columns if c not in lead]).sort(
+        lead[:2] or ["sample"], maintain_order=True)
 
 
 # ---------------------------------------------------------------- annotation
@@ -398,13 +230,6 @@ def main() -> None:
 
     p.add_argument("--jobs", "-j", type=int, default=min(8, (os.cpu_count() or 2)),
                    help="Parallel readers (default: %(default)s).")
-    p.add_argument("--executor", choices=("thread", "process"), default="thread",
-                   help="thread (default) overlaps GPFS latency without per-worker "
-                        "interpreter startup; process is slower at this size.")
-    p.add_argument("--stream-tsv", action="store_true",
-                   help="Append to one shared TSV under a lock instead of gathering "
-                        "in memory. Not atomic; for inputs too large to gather. "
-                        "Cannot apply the taxonomy joins.")
 
     p.add_argument("--sample-regex", default=DEFAULT_SAMPLE_RE,
                    help="Named-group regex over the sample name. Recognises "
@@ -448,20 +273,12 @@ def main() -> None:
     stats_files = stats_from_profile_db(args.profile_db, args.suffix)
     if not stats_files:
         sys.exit(f"ERROR: {args.profile_db} lists no profiles")
-    print(f"  found {len(stats_files)} sample(s); reading with {args.jobs} "
-          f"{args.executor} worker(s)")
+    print(f"  {len(stats_files)} sample(s); reading with {args.jobs} thread(s)")
 
     parquet_out = args.out.with_suffix(".parquet")
     tsv_out = args.out.with_suffix(".tsv")
 
-    if args.stream_tsv:
-        if args.gtdb_taxonomy or args.sample_metadata:
-            sys.exit("ERROR: --stream-tsv cannot apply the taxonomy joins (it never "
-                     "holds the whole table). Run it without them, or drop --stream-tsv.")
-        stream_to_tsv(stats_files, tsv_out, args.jobs, args.executor, sample_re, fix_dot)
-        return
-
-    long = read_parallel(stats_files, args.jobs, args.executor, sample_re, fix_dot)
+    long = read_parallel(stats_files, args.jobs, sample_re, fix_dot)
     print(f"  long table: {long.height} rows x {long.width} cols")
     print(f"  samples: {long.select('sample').n_unique()}   "
           f"references: {long.select('genome').n_unique()}")
@@ -489,10 +306,8 @@ def main() -> None:
                         if x is not None)
         print(f"  seeds: {seeds}   depths: {depths}")
 
-    # genome_stats holds only references that got SOME coverage, so per-sample
-    # row counts legitimately differ (a real sample showed 64 of 151). This is
-    # reported, not warned about: the number of references a sample touched is
-    # information, and an earlier version flagged it as a defect on every run.
+    # genome_stats holds only references with some coverage, so row counts per
+    # sample differ legitimately.
     counts = long.group_by("sample").len().select("len").to_series()
     print(f"  references per sample: min {counts.min()}  median "
           f"{counts.median():.0f}  max {counts.max()}")

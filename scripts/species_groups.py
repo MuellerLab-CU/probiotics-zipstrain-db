@@ -1,55 +1,22 @@
 #!/usr/bin/env python3
-"""Assign every included genome to its GTDB reference groups and write one
-profile manifest per group.
+"""Assign every kept genome to its GTDB reference groups and write one profile
+manifest per group.
 
-WHAT A GROUP IS.  One GTDB reference genome, plus EVERY included genome that
-reference is PRESENT in. A genome with two present references belongs to both
-groups -- that is the point, not a defect: a query that double-maps the same
-way gets compared against both groups and the union of the answers is the
-candidate set.
+A group is one GTDB reference plus every kept genome that reference is present
+in. A genome with two present references belongs to both groups: a query that
+maps the same way is compared against both, and the answers are combined.
 
-THERE IS NO DEREPLICATION.  Groups used to hold one representative per cluster.
-They now hold every genome, because a representative is not a safe proxy for
-its cluster: popANI is a distance and distances add, so with a 99.999
-clustering threshold a query essentially identical to a member could sit up to
-two cluster radii from that member's representative --
+Every member is in the group, not one representative per cluster. popANI is a
+distance, so a query identical to one member can sit up to two cluster radii
+from that member's representative and miss the same-strain cutoff.
 
-    d(query, rep) <= d(query, member) + d(member, rep)
+Groups with at least --min-members members get a matrix store in the next
+step. A smaller group (by default a single genome) has no within-group pair to
+compare, so it gets no store, and a query is compared with its member
+directly. has_store records which, so the typer does not have to infer it.
 
--- which on the first build put 18 of 18 EVC001 samples just BELOW the
-same-strain cutoff against their representative, while samples of the
-representative's own strain cleared it. Comparing against members directly
-removes that failure mode, at the cost of a larger within-group pair count.
-
-WHY PER-GROUP STORES AT ALL.  A query is typed by comparing it against the
-genomes it could plausibly be, and `zipstrain compare` is all-vs-all over
-whatever profiles it is handed. Handing it a pre-built matrix store for the
-group means only the query-vs-member column is computed: run_matrix_compare
-(matrix_workflow.py:255-300) diffs the requested profiles against the store's
-sample list, appends only what is new, and matrix_compare skips every pair that
-already carries a completion key.
-
-THE SCOPE IS WHAT MAKES THIS SHIPPABLE.  Each store is built with
-`compare --scope <reference>`, which reaches build_matrix_hdf5(genome=scope) and
-restricts the store to that one genome's matrix. The store holds roughly one
-byte per reference position per sample, so an unscoped 151-reference store over
-809 samples measured ~250 GB, while a single ~2.5 Mb reference over a few
-hundred members is well under a gigabyte. Scoping is the difference between a
-200 GB database and a ~2 GB one.
-
-AND IT FIXES THE KERNEL CHOICE PERMANENTLY.  _validate_existing_matrix_run
-(matrix_workflow.py:99-145) compares a query run's min_cov, ani_method/storage
-mode and `calculate` against the store's metadata and raises on mismatch. A
-store built with calculate=genome_ani under the block kernel can never answer a
-query asking for max_identical_stretch. So the stores are built with the anchor
-kernel and calculate=all; at group scale the extra cost is affordable, and it is
-not recoverable later without a rebuild.
-
-SINGLETON GROUPS get no store (has_store = false). A group with one member has
-no within-group pair for the build-time compare to produce, and rather than rely
-on how zipstrain handles a zero-pair store, typing against such a group is a
-single direct `--method standard` comparison. It is recorded here so the typing
-tool can see which branch to take rather than inferring it.
+species_groups.tsv gives each group's manifest path relative to itself, so the
+table names no build path.
 """
 
 from __future__ import annotations
@@ -84,9 +51,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--universe", type=pathlib.Path, required=True,
-                   help="typing_genome_meta.tsv from presence_exclusions.py -- "
-                        "the included genomes minus the presence exclusions. "
-                        "Replaces the old --representatives.")
+                   help="typing_genome_meta.tsv from presence_exclusions.py: "
+                        "the included genomes minus the presence exclusions.")
     p.add_argument("--stats-present", type=pathlib.Path, required=True,
                    help="genome_stats_present.parquet from presence_exclusions.py")
     p.add_argument("--profile-db", type=pathlib.Path, required=True,
@@ -118,8 +84,6 @@ def main() -> None:
             sys.exit(f"ERROR: {args.stats_present} has no column {col!r}.\n"
                      f"       columns: {', '.join(present.columns)}")
 
-    # profiles.csv is what compare consumes; the location column is what the
-    # group manifests must carry verbatim.
     pdb = pd.read_csv(args.profile_db)
     for col in ("profile_name", "profile_location"):
         if col not in pdb.columns:
@@ -128,7 +92,6 @@ def main() -> None:
     loc = dict(zip(pdb["profile_name"].astype(str), pdb["profile_location"].astype(str)))
     print(f"profile db     : {len(loc)} profiles from {args.profile_db.name}")
 
-    # EVERY included genome, not one representative per cluster.
     sub = present[present["accession"].astype(str).isin(universe_accs)].copy()
     if sub.empty:
         sys.exit("ERROR: no included genome appears in the present table. Check "

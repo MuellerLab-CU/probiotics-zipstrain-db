@@ -85,17 +85,10 @@ presence_min_cov_use_fug: 2.0
 presence_min_coverage: 0.1
 
 # ---- 5. presence rules ----------------------------------------------------
-# GTDB is used as downloaded: references no probiotic maps to on its own (e.g.
-# B. animalis_B) stay in, as positive markers for their groups. Ambiguity is
-# handled by excluding probiotic genomes (presence_exclusions), which needs no
-# re-mapping.
-#
-# Leave at 0. A ~0.55 breadth floor was considered and rejected: secondary
-# references carry 0.9-1.3 M co-coverable sites against the primaries'
-# 1.3-1.6 M, so low breadth there means "covers half a reference", not "little
-# evidence" -- and such a floor drops both B. infantis hits (0.506, 0.518),
-# which stops the double-mapping rule from firing at all.
-presence_min_breadth: 0.0
+# Genomes the panel cannot identify are excluded (no present reference, or a
+# double mapping that looks like a mixture of other genomes); the GTDB
+# reference is used as downloaded. Presence itself is zipstrain's call, set by
+# the presence_* keys under profiling.
 
 # ---- 6. species-group stores ----------------------------------------------
 # One matrix store per GTDB reference group, holding every included genome that

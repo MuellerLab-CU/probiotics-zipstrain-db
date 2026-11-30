@@ -1,52 +1,26 @@
 #!/usr/bin/env python3
-"""Derive the present-reference set per probiotic, count double mapping, and
-exclude the genomes that cannot be resolved.
+"""Derive each genome's set of present references, report double mapping, and
+exclude the genomes the panel cannot identify.
 
-TWO EXCLUSION RULES, both applied to the RAW presence calls.
+Both rules use zipstrain's presence calls as they are.
 
-RULE A -- maps to nothing.  A probiotic with no present reference was never
-detected by the panel, so no query read can ever be assigned to it. It is
-excluded outright.
+RULE A: no present reference. The genome was never detected by the panel, so
+no query can be assigned to it.
 
-RULE B -- unresolvable double mapping.  For a probiotic p with present set S(p)
-of two or more references, ask of each reference r in S(p): does some OTHER
-probiotic have r as its ONLY present reference? If that holds for EVERY r in
-S(p), exclude p.
+RULE B: unresolvable double mapping. A genome p with two or more present
+references is excluded if EVERY one of them is also the only present reference
+of some other genome. A sample holding those other genomes together then shows
+the same presence pattern as a sample holding p alone, and nothing downstream
+can tell them apart. If even one of p's references is never anyone's only
+reference, that reference can only come from p's group: it is a positive
+marker, and p is kept.
 
-The reasoning is about what a mixed sample looks like. If every reference in
-p's signature can be produced on its own by some other product, then a sample
-containing that set of other products presents an identical presence pattern to
-a sample containing p alone, and nothing downstream can tell them apart. In
-this dataset that is the B. longum + B. infantis case: both references are the
-sole reference of many single-mapping products, so a sample holding one of each
-is indistinguishable from the two subsp. suis / unspecified genomes.
+One pass is enough. The "only reference of another genome" set comes from
+genomes with exactly one present reference, and Rule B only excludes genomes
+with two or more, so no exclusion can change another genome's verdict.
 
-If instead one reference in S(p) is never seen alone, that reference is a
-positive marker: its presence can only arise from p's group, and the group
-stays resolvable. That is why B. animalis_B, sp959028125, sp959020145 and
-pseudolongum_C do NOT trigger an exclusion -- no single probiotic maps to them,
-so they carry information rather than ambiguity. It is also why the earlier
-plan to delete those references from GTDB was dropped: they are the thing that
-makes their groups identifiable.
-
-ONE PASS IS A FIXED POINT.  The "sole-present elsewhere" set is built from
-probiotics with exactly one present reference, and Rule B only ever excludes
-probiotics with two or more. So no exclusion can remove a genome that another
-genome's verdict depended on, and iterating would change nothing.
-
-WHAT IS DELIBERATELY NOT EXCLUDED.  A probiotic that is the only member of its
-GTDB reference group is kept. It shares no comparison with anything, so
-dereplication cannot evaluate it -- but it is perfectly typeable: a query
-hitting that reference can only be that product. Those genomes are flagged in
-the report, not removed.
-
-NO BREADTH FLOOR BY DEFAULT.  --min-breadth exists but defaults to 0, and it
-should stay there. A floor around 0.55 was considered and rejected on the data:
-the marginally-covered secondary references carry 0.9-1.3 M co-coverable sites
-against the primaries' 1.3-1.6 M, so low breadth there means "covers half of a
-reference", not "little evidence". Worse, a floor drops both B. infantis hits
-(breadth 0.506 and 0.518), which makes both references single-present and stops
-Rule B firing at all -- the one real exclusion disappears.
+Not excluded: a genome that shares no reference with any other. A query
+hitting its reference can only be that genome. It is flagged alone_in_group.
 """
 
 from __future__ import annotations
@@ -79,22 +53,17 @@ def main() -> None:
     p.add_argument("--stats-long", type=pathlib.Path, required=True,
                    help="genome_stats_long.parquet from collect_genome_stats.py")
     p.add_argument("--sample-metadata", type=pathlib.Path, required=True,
-                   help="included_genome_meta.tsv -- the full genome universe.")
+                   help="included_genome_meta.tsv: every genome considered.")
     p.add_argument("--out-dir", type=pathlib.Path, required=True)
     p.add_argument("--prefix", default="")
     p.add_argument("--sample-key", default="assembly_accession")
     p.add_argument("--presence-col", default="presence")
     p.add_argument("--present-value", default="present")
+    # breadth, not ber: at high coverage ber = breadth / (1 - exp(-0.883 *
+    # coverage)) is just breadth, so ranking by it adds nothing.
     p.add_argument("--rank-by", default="breadth",
-                   help="Column ranked within a sample to give present_rank "
-                        "(default: %(default)s). breadth, not ber: ber degenerates "
-                        "to breadth once coverage is high, since "
-                        "ber = breadth / (1 - exp(-0.883*coverage)) and the "
-                        "denominator is 1 at these depths.")
-    p.add_argument("--min-breadth", type=float, default=0.0,
-                   help="Optional breadth floor on a presence call. Default 0 "
-                        "(disabled) -- see the module docstring for why a floor "
-                        "removes the only real exclusion.")
+                   help="Column ranked within a genome to give present_rank "
+                        "(default: %(default)s).")
     p.add_argument("--no-rule-b", action="store_true",
                    help="Skip the double-mapping exclusion; report it only.")
     args = p.parse_args()
@@ -133,11 +102,6 @@ def main() -> None:
 
     # ------------------------------------------------------- present subset
     present = stats[stats[args.presence_col] == args.present_value].copy()
-    if args.min_breadth > 0:
-        before = len(present)
-        present = present[present[args.rank_by] >= args.min_breadth]
-        print(f"  --min-breadth {args.min_breadth}: {before} -> {len(present)} "
-              f"presence call(s)  [NOT RECOMMENDED -- see docstring]")
 
     present["present_rank"] = (present.groupby("accession")[args.rank_by]
                                .rank("dense", ascending=False).astype(int))
@@ -157,9 +121,7 @@ def main() -> None:
     rule_a = sorted(acc for acc, refs in pset.items() if len(refs) == 0)
 
     # ------------------------------------------- rule B: unresolvable doubles
-    # A reference is "sole" if some probiotic has it as its ONLY present
-    # reference. Those probiotics all have |S| == 1 and so can never be excluded
-    # by rule B, which is why this set does not need recomputing after exclusion.
+    # A reference is "sole" if some genome has it as its only present reference.
     sole = {refs[0] for refs in pset if len(refs) == 1}
 
     combos = Counter(refs for refs in pset if len(refs) >= 2)
@@ -222,8 +184,7 @@ def main() -> None:
         lambda a: ";".join(pset.get(a, ())))
     typing["n_present"] = typing[key].astype(str).map(lambda a: len(pset.get(a, ())))
 
-    # Kept, but alone in every reference group it belongs to: nothing to compare
-    # against, so dereplication cannot evaluate it. Typeable all the same.
+    # Kept, but alone in every group it belongs to: typeable all the same.
     kept_set = set(kept)
     shared = Counter(r for a in kept for r in pset.get(a, ()))
     alone = sorted(a for a in kept
@@ -231,9 +192,7 @@ def main() -> None:
     typing["alone_in_group"] = typing[key].astype(str).isin(alone)
     if alone:
         print(f"  NOTE  {len(alone)} kept genome(s) share no reference with any "
-              f"other probiotic: dereplication cannot evaluate them, but a query "
-              f"hitting their reference can only be that product. Flagged as "
-              f"alone_in_group, not excluded.")
+              f"other genome; flagged alone_in_group, not excluded.")
 
     present_kept = present[present["accession"].astype(str).isin(kept_set)]
 
@@ -243,7 +202,7 @@ def main() -> None:
     write_both(double_report, out / f"{pre}double_mapping_report", "combinations")
     write_both(exc_df, out / f"{pre}presence_exclusions", "excluded genomes")
     write_both(typing.reset_index(drop=True),
-               out / f"{pre}typing_genome_meta", "dereplication universe")
+               out / f"{pre}typing_genome_meta", "typed genomes")
 
 
 if __name__ == "__main__":

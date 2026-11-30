@@ -258,12 +258,6 @@ if RUN_QC:
             "pre-scored panel instead.")
 
 # ---- presence ------------------------------------------------------------
-# Optional: a breadth floor on presence calls. Default 0 (off) and it should
-# stay there -- a ~0.55 floor drops both marginal B. infantis hits, which makes
-# both references single-present and stops the double-mapping rule firing at
-# all. See presence_exclusions.py.
-PRESENCE_MIN_BREADTH = float(config.get("presence_min_breadth", 0.0))
-
 # zipstrain's presence call, made at profile time. The defaults are zipstrain
 # 2.0.0's own; they are passed explicitly so the values used are the config's,
 # and recorded in profile_params.tsv (zipstrain does not record them).
@@ -271,10 +265,6 @@ PRESENCE = {k: float(config.get(k, d)) for k, d in (
     ("presence_ber", 0.5), ("presence_fug", 1.0),
     ("presence_min_cov_use_fug", 2.0), ("presence_min_coverage", 0.1))}
 PRESENCE_ARGS = " ".join(f"--{k.replace('_', '-')} {v}" for k, v in PRESENCE.items())
-
-# Metadata tables. The taxonomy one is optional (it only annotates the stats
-# table); the sample one is the genome universe, and under RUN_QC it is produced
-# by the checkpoint rather than configured.
 
 # ---- per-species group stores -------------------------------------------
 # These are the ONLY compare in the pipeline now, and the query-time artifact.
@@ -361,17 +351,14 @@ FASTQ    = BASE / "fastq"
 SHARDS   = FASTQ / "reads_shards"
 MAPPED   = BASE / "mapped"
 PROFILES = BASE / "profiles"
-# `zipstrain profile` auto-generates four assets into <run-dir>/profiling_assets
-# on its first call. They depend only on the reference and the STB, not on any
-# sample, and building them is the fixed cost of the profiling stage. Built
-# ONCE here, in a run-dir of their own OUTSIDE profiles/, then handed to every
-# per-sample job. Outside, because a run-dir also receives that invocation's own
-# *_profile.parquet, and profile_db finds parquets by walking profiles/ -- a
-# stray one there would be counted as a sample.
+# `zipstrain profile` generates four assets into <run-dir>/profiling_assets on
+# its first call. They depend only on the reference and the STB, so they are
+# built once, in a run-dir of their own outside profiles/, and handed to every
+# per-sample job.
 ASSETS_RUN = BASE / "assets"
 ASSETS     = ASSETS_RUN / "profiling_assets"
 COMPARE  = BASE / "compare"
-ANALYSIS = BASE / "analysis"      # mapping stats, exclusions, dereplication
+ANALYSIS = BASE / "analysis"      # genome stats and presence exclusions
 GROUPS   = BASE / "species_groups"
 DB       = BASE / "database"      # the shippable panel
 RESULTS  = BASE / "results"
@@ -380,17 +367,15 @@ BENCH    = BASE / "benchmarks"    # per-job resource use, written by Snakemake
 
 INCLUDED_META = QC / "included_genome_meta.tsv"
 CHECKM2_REPORT = QC / "checkm2" / "quality_report.tsv"
-# The post-exclusion universe: included minus (no present reference) minus
-# (unresolvable double mapping). This, not INCLUDED_META, is what dereplication
-# takes as its genome universe.
+# The included genomes minus the presence exclusions: the genomes that are typed.
 TYPING_META = ANALYSIS / "typing_genome_meta.tsv"
 GROUP_INDEX = GROUPS / "species_groups.tsv"
 
 # Where the genome universe comes from. Under RUN_QC it is a checkpoint output;
 # otherwise it is the configured list, as before.
 GENOME_LIST = INCLUDED_META if RUN_QC else Path(config["genome_list"])
-# Representative-selection keys live in the same table that defines the
-# universe, so sample_metadata follows GENOME_LIST unless overridden.
+# Per-genome metadata (species, organism name) comes from the same table,
+# unless sample_metadata overrides it.
 SAMPLE_METADATA = config.get("sample_metadata") or (
     str(INCLUDED_META) if RUN_QC else config.get("genome_list"))
 
@@ -1192,7 +1177,7 @@ rule manifest:
             print(f"  {k:26s} {v}")
 
 
-# ================================================ 3. mapping stats and rules ==
+# ================================================= 3. presence and groups ===
 
 rule genome_stats_long:
     """Gather every per-sample genome_stats table into one long table: exactly
@@ -1229,24 +1214,16 @@ rule genome_stats_long:
 
 
 rule presence_exclusions:
-    """Apply the presence rules and fix the typing universe.
+    """Exclude the genomes the panel cannot identify, from zipstrain's
+    presence calls; see presence_exclusions.py for the reasoning.
 
-    Two exclusions, both on the RAW presence calls:
-      A. no present reference at all -- undetectable by this panel (9 genomes
-         on the 809-genome build, all species with no GTDB representative).
-      B. unresolvable double mapping -- every present reference is ALSO the
-         sole reference of some other probiotic, so the combination is
-         indistinguishable from a mixture of those products. On this data only
-         B. longum + B. infantis qualifies, excluding 2 genomes.
+      A. no present reference: undetectable.
+      B. two or more present references, each of which is also some other
+         genome's only present reference: indistinguishable from a mixture of
+         those genomes.
 
-    Note what rule B does NOT do: it keeps B. animalis_B, sp959028125,
-    sp959020145 and pseudolongum_C, because no single probiotic maps to any of
-    them. Those references are therefore positive markers for their groups, and
-    deleting them from GTDB -- the earlier plan -- would have removed the thing
-    that makes those groups identifiable. GTDB is left untouched and only
-    probiotic genomes are excluded, which is also why no re-mapping is needed:
-    competitive mapping is per-sample, so dropping one sample changes nothing
-    about any other.
+    Only genomes are excluded; the GTDB reference is left as it is, so nothing
+    is re-mapped.
     """
     input:
         stats = ANALYSIS / "genome_stats_long.parquet",
@@ -1260,8 +1237,6 @@ rule presence_exclusions:
     params:
         outdir  = ANALYSIS,
         scripts = SCRIPTS,
-        brdarg  = (f"--min-breadth {PRESENCE_MIN_BREADTH}"
-                   if PRESENCE_MIN_BREADTH > 0 else ""),
     benchmark:
         str(BENCH / "presence_exclusions.tsv"),
     log:
@@ -1274,29 +1249,19 @@ rule presence_exclusions:
         python3 -I {params.scripts}/presence_exclusions.py \
             --stats-long      {input.stats} \
             --sample-metadata {input.meta} \
-            --out-dir         {params.outdir} \
-            {params.brdarg} 2>&1 | tee {log}
+            --out-dir         {params.outdir} 2>&1 | tee {log}
         """
 
 
 # =============================================== 5. per-species group stores ==
 
 checkpoint species_groups:
-    """CHECKPOINT -- assign every included genome to its GTDB reference groups.
+    """CHECKPOINT: one group per GTDB reference, holding every kept genome
+    that reference is present in. A genome with two present references is in
+    both groups, so a query that maps the same way is compared against both.
 
-    A checkpoint because species_store is scattered over the group set, and
-    that set is a function of which references the genomes turned out to be
-    present in. It cannot be enumerated until the presence rules have run.
-
-    One group per GTDB reference, holding EVERY included genome that reference
-    is present in -- not one representative per cluster. A genome with two
-    present references is in both groups, deliberately: a query that
-    double-maps the same way is compared against both and the answers are
-    unioned.
-
-    The universe is TYPING_META: included by CheckM2, minus the genomes with
-    no presence hit and the unresolvable double mappings. There is no
-    representatives.tsv any more, because there is no dereplication.
+    A checkpoint because species_store is scattered over the groups, which are
+    known only once the presence rules have run.
     """
     input:
         universe = TYPING_META,
