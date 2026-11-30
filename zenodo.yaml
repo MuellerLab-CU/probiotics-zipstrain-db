@@ -1,0 +1,11 @@
+# The Zenodo upload's environment (utils/zenodo.py): create once by hand.
+# The script uses the standard library only; this pins a python new enough
+# for it (>= 3.8), since a cluster's system python3 may be older.
+#   conda env create -f zenodo.yaml
+#   conda activate zenodo
+#   python utils/zenodo.py status --record <id>
+name: zenodo
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12.16
