@@ -1534,6 +1534,8 @@ rule database:
 
     Takes every file it ships as an input, so it reruns when any of them
     changes, and writes the whole folder, so a rerun starts from nothing.
+    The outputs are files, not directory(DB): Snakemake writes a
+    .snakemake_timestamp into a directory output, after CHECKSUMS.
     """
     input:
         unpack(agg_group_store_files),
@@ -1554,8 +1556,10 @@ rule database:
         profile    = PROFILES / "profile_params.tsv",
         store      = GROUPS / "store_params.tsv",
     output:
-        db = directory(DB),
+        manifest  = DB / "manifest.tsv",
+        checksums = DB / "CHECKSUMS",
     params:
+        db      = DB,
         scripts = SCRIPTS,
         stores  = GROUPS / "stores",
         assets  = ASSETS,
@@ -1575,7 +1579,7 @@ rule database:
         r"""
         mkdir -p $(dirname {log})
         python3 -I {params.scripts}/assemble_database.py \
-            --out-dir           {output.db} \
+            --out-dir           {params.db} \
             --database-name     {params.name} \
             --version           {params.version} \
             --pipeline-commit   {params.commit} \
@@ -1609,7 +1613,7 @@ rule dbcheck:
     the build directory and the build account.
     """
     input:
-        db = DB,
+        checksums = DB / "CHECKSUMS",
     output:
         report = BASE / "dbcheck.txt",
     params:
@@ -1641,12 +1645,13 @@ rule archive:
     """Pack the checked database for publishing, with SHA256SUMS beside it.
     Uploading is a separate, deliberate step."""
     input:
-        report = BASE / "dbcheck.txt",
-        db     = DB,
+        report    = BASE / "dbcheck.txt",
+        checksums = DB / "CHECKSUMS",
     output:
         archive = DB_ARCHIVE,
         sums    = DB_DIR / "SHA256SUMS",
     params:
+        db      = DB,
         scripts = SCRIPTS,
     log:
         str(LOGS / "archive.log"),
@@ -1654,7 +1659,7 @@ rule archive:
         ENV_ZIPSTRAIN
     shell:
         r"""
-        python3 -I {params.scripts}/archive_database.py {input.db} {output.archive} \
+        python3 -I {params.scripts}/archive_database.py {params.db} {output.archive} \
             {output.sums} 2>&1 | tee {log}
         """
 
